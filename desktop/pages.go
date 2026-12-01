@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -33,12 +34,43 @@ func (d *Desktop) render() {
 	default:
 		content = d.overview()
 	}
-	d.root.Objects = []fyne.CanvasObject{container.NewVScroll(container.NewPadded(content))}
+	for name, button := range d.nav {
+		button.Importance = widget.LowImportance
+		if name == d.page {
+			button.Importance = widget.HighImportance
+		}
+		button.Refresh()
+	}
+	d.workspace.SetText("Бизнес-банк · " + d.modeLabel())
+	localTitle := "Данные локального банка"
+	if d.server == nil {
+		localTitle = d.org().Name
+	}
+	body := container.NewVBox(display(d.page, 32, ink))
+	if d.server != nil {
+		switch d.page {
+		case "Обзор", "Счета", "Документы", "Контрагенты":
+			page := d.page
+			selector := container.NewGridWithColumns(2,
+				widget.NewButton("Серверный профиль", func() { d.showLocalBank[page] = false; d.render() }),
+				widget.NewButton("Локальная организация", func() { d.showLocalBank[page] = true; d.render() }))
+			body.Add(selector)
+			if !d.showLocalBank[page] {
+				content = d.serverPanel()
+				localTitle = ""
+			}
+		}
+	}
+	if localTitle != "" {
+		body.Add(widget.NewLabel(localTitle))
+	}
+	body.Add(content)
+	d.root.Objects = []fyne.CanvasObject{container.NewVScroll(container.NewPadded(body))}
 	d.root.Refresh()
 }
 
 func panel(heading, detail string, items ...fyne.CanvasObject) *widget.Card {
-	return widget.NewCard(heading, detail, container.NewVBox(items...))
+	return widget.NewCard(heading, detail, tile(surface, 12, container.NewVBox(items...)))
 }
 
 func (d *Desktop) overview() fyne.CanvasObject {
@@ -50,9 +82,10 @@ func (d *Desktop) overview() fyne.CanvasObject {
 	documents := listDocuments(org, "", "", false)
 	recent := d.documentRows(documents[:min(4, len(documents))])
 	return container.NewVBox(
-		panel("Доступно на счетах", org.Name, title(money(total)), container.NewHBox(
-			widget.NewButton("Перевод на карту", func() { d.transfer(true, "") }),
-			widget.NewButton("Платёж поставщику", func() { d.transfer(false, "") }))),
+		tile(navy, 16, container.NewVBox(display("Доступно на счетах", 15, tint), display(money(total), 35, surface))),
+		container.NewGridWithColumns(2,
+			primary("Перевод на карту", func() { d.transfer(true, "") }),
+			widget.NewButton("Платёж поставщику", func() { d.transfer(false, "") })),
 		panel("Последние документы", "", recent, widget.NewButton("Все документы", func() { d.navigate("Документы") })),
 		panel("Прогноз до конца месяца", "", wrapped("В расчёт входит известный расход на аренду."),
 			widget.NewButton("Спросить ChaCha", func() { d.prompt.SetText("Хватит ли денег до конца месяца?") })))
@@ -254,14 +287,38 @@ func (d *Desktop) products() fyne.CanvasObject {
 }
 
 func (d *Desktop) tax() fyne.CanvasObject {
-	return panel("Налоги", "BiTax требует подключения к интернету", wrapped("В офлайн-версии можно открыть заявления и платёжные документы симулятора."),
-		widget.NewButton("Документы", func() { d.navigate("Документы") }))
+	settings := widget.NewButton("Настроить адрес BiTax", d.editSettings)
+	var action fyne.CanvasObject = settings
+	if d.settings.TaxPortalURL != "" {
+		if address, err := url.Parse(d.settings.TaxPortalURL); err == nil {
+			action = widget.NewHyperlink("Открыть BiTax в браузере", address)
+		}
+	}
+	return panel("Налоги", "Налоговый расчёт и внешние сервисы",
+		wrapped("Для расчёта нужны налоговый режим, период, доходы и расходы, а также уплаченные авансы."),
+		action, widget.NewButton("Открыть документы", func() { d.navigate("Документы") }))
 }
 
 func (d *Desktop) searchPage() fyne.CanvasObject {
-	return panel("Поиск", "Локальные данные", wrapped("Поиск платежей и проверка контрагентов доступны по данным симулятора."),
-		widget.NewButton("Документы", func() { d.navigate("Документы") }),
-		widget.NewButton("Контрагенты", func() { d.navigate("Контрагенты") }))
+	query := widget.NewEntry()
+	query.SetPlaceHolder("Поисковый запрос без реквизитов и личных данных")
+	fail := wrapped("")
+	open := func() {
+		text := strings.TrimSpace(query.Text)
+		if text == "" {
+			fail.SetText("Введите поисковый запрос")
+			return
+		}
+		address := &url.URL{Scheme: "https", Host: "duckduckgo.com", RawQuery: url.Values{"q": {text}}.Encode()}
+		if err := fyne.CurrentApp().OpenURL(address); err != nil {
+			fail.SetText("Не удалось открыть браузер. " + err.Error())
+		}
+	}
+	return container.NewVBox(
+		panel("Поиск по банку", "Платежи, документы и контрагенты",
+			widget.NewButton("Документы", func() { d.navigate("Документы") }),
+			widget.NewButton("Контрагенты", func() { d.navigate("Контрагенты") })),
+		panel("Поиск в интернете", "Запрос отправится в браузер после нажатия кнопки", query, primary("Открыть поиск", open), fail))
 }
 
 func (d *Desktop) help() fyne.CanvasObject {

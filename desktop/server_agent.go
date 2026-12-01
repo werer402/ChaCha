@@ -26,6 +26,7 @@ type serverDraft struct {
 }
 
 type serverTemplate struct {
+	ID     string
 	Title  string
 	Fields []struct{ Label, Value string }
 }
@@ -42,6 +43,7 @@ type serverAgent struct {
 	http            *http.Client
 	ctx             context.Context
 	win             fyne.Window
+	cancel          context.CancelFunc
 }
 
 func newServerAgent(ctx context.Context, win fyne.Window, base string, clientID int) (*serverAgent, error) {
@@ -49,10 +51,11 @@ func newServerAgent(ctx context.Context, win fyne.Window, base string, clientID 
 	if err != nil || (address.Scheme != "http" && address.Scheme != "https") || address.Hostname() == "" || address.User != nil || address.RawQuery != "" || address.Fragment != "" {
 		return nil, errors.New("укажите HTTP(S)-адрес сервера ChaCha")
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &serverAgent{
 		base: strings.TrimRight(base, "/"), sessionID: nonce(), clientID: clientID,
 		http: &http.Client{Timeout: 100 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		ctx:  ctx, win: win,
+		ctx:  ctx, cancel: cancel, win: win,
 	}, nil
 }
 
@@ -123,68 +126,6 @@ func (a *serverAgent) action(path string, payload map[string]any, result any) er
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(result)
 }
 
-func (a *serverAgent) content() fyne.CanvasObject {
-	input := widget.NewMultiLineEntry()
-	input.SetMinRowsVisible(2)
-	input.SetPlaceHolder("Например, «Переведи 150 BYN Николаю Петровичу»")
-	history := container.NewVBox()
-	scroll := container.NewVScroll(history)
-	current := wrapped("")
-	appendMessage := func(label, text string) {
-		history.Add(container.NewVBox(title(label), wrapped(text)))
-		scroll.ScrollToBottom()
-	}
-	var send *widget.Button
-	send = widget.NewButton("Отправить", func() {
-		query := strings.TrimSpace(input.Text)
-		if query == "" {
-			return
-		}
-		if len([]rune(query)) > 4000 {
-			dialog.ShowInformation("Запрос", "Сократите запрос до 4000 символов.", a.win)
-			return
-		}
-		input.SetText("")
-		appendMessage("Вы", query)
-		send.Disable()
-		current.SetText("Соединяюсь с сервером…")
-		go func() {
-			reply, err := a.stream(query, func(label string) {
-				fyne.Do(func() {
-					if a.ctx.Err() == nil {
-						appendMessage("Шаг", label)
-					}
-				})
-			})
-			fyne.Do(func() {
-				if a.ctx.Err() != nil {
-					return
-				}
-				send.Enable()
-				current.SetText("")
-				if err != nil {
-					appendMessage("ChaCha", err.Error())
-					return
-				}
-				appendMessage("ChaCha", reply.Reply)
-				if reply.Draft != nil {
-					draft := *reply.Draft
-					history.Add(widget.NewButton("Открыть платёж", func() { a.showPayment(draft, appendMessage) }))
-					a.showPayment(draft, appendMessage)
-				}
-				if len(reply.TemplateDrafts) > 0 {
-					history.Add(widget.NewButton("Открыть документы", func() { a.showTemplates(reply.TemplateDrafts) }))
-					a.showTemplates(reply.TemplateDrafts)
-				}
-			})
-		}()
-	})
-	return container.NewPadded(container.NewBorder(
-		container.NewVBox(title("ChaCha · Серверный агент"), wrapped("Демо-профиль банка · запросы выполняются на сервере")),
-		container.NewVBox(current, input, send), nil, nil, scroll,
-	))
-}
-
 func (a *serverAgent) showTemplates(templates []serverTemplate) {
 	list := container.NewVBox()
 	for _, template := range templates {
@@ -204,16 +145,29 @@ func (a *serverAgent) showTemplates(templates []serverTemplate) {
 	box.Show()
 }
 
-func (a *serverAgent) showPayment(d serverDraft, message func(string, string)) {
+func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) {
 	otp := widget.NewEntry()
 	otp.SetPlaceHolder("Шесть цифр")
 	otp.Hide()
 	options := container.NewVBox()
 	status := wrapped("")
-	details := wrapped(fmt.Sprintf("Документ #%d\nПолучатель: %s\nУНП: %s\nСчёт получателя: %s\nБанк: %s · %s\nСчёт списания: %s\nСумма: %s %s\nНазначение: %s",
-		d.DocumentID, d.CounterpartyName, d.CounterpartyUnp, d.CounterpartyAccount, d.CounterpartyBank,
-		d.CounterpartyBic, d.CustomerAccount, d.Amount, d.Currency, d.Purpose))
-	box := dialog.NewCustom("Проверьте платёж", "Закрыть", container.NewVBox(details, status, otp, options), a.win)
+	amount := tile(navy, 14, container.NewVBox(
+		display("К подтверждению", 15, tint), display(d.Amount+" "+d.Currency, 29, surface),
+		display(d.CounterpartyName, 20, surface)))
+	rows := container.NewVBox()
+	for _, row := range [][2]string{{"Документ", fmt.Sprintf("#%d", d.DocumentID)}, {"УНП", d.CounterpartyUnp},
+		{"Счёт получателя", d.CounterpartyAccount}, {"Банк получателя", d.CounterpartyBank + " · " + d.CounterpartyBic},
+		{"Счёт списания", d.CustomerAccount}, {"Назначение", d.Purpose}} {
+		rows.Add(container.NewVBox(title(row[0]), wrapped(row[1])))
+	}
+	body := container.NewBorder(amount, container.NewVBox(status, otp, options), nil, nil, container.NewVScroll(rows))
+	box := dialog.NewCustom("Платёжное поручение", "Закрыть", body, a.win)
+	if d.Status == "confirmed" || d.Status == "cancelled" {
+		status.SetText("Состояние: " + map[string]string{"confirmed": "Подтверждён", "cancelled": "Отменён"}[d.Status])
+		box.Resize(fyne.NewSize(630, 550))
+		box.Show()
+		return
+	}
 	var buttons []*widget.Button
 	run := func(path string, payload map[string]any, result any, done func()) {
 		for _, button := range buttons {
@@ -240,13 +194,14 @@ func (a *serverAgent) showPayment(d serverDraft, message func(string, string)) {
 		}()
 	}
 	var confirmation struct{ Reply string }
-	confirm := widget.NewButton("Подписать кодом", func() {
+	confirm := primary("Подписать кодом", func() {
 		code := strings.TrimSpace(otp.Text)
 		if len(code) != 6 || strings.ContainsFunc(code, func(r rune) bool { return r < '0' || r > '9' }) {
 			status.SetText("Введите шестизначный код.")
 			return
 		}
 		run("confirm-sms", map[string]any{"smsCode": code}, &confirmation, func() {
+			d.Status = "confirmed"
 			box.Hide()
 			message("ChaCha", confirmation.Reply)
 		})
@@ -255,11 +210,12 @@ func (a *serverAgent) showPayment(d serverDraft, message func(string, string)) {
 	cancel := widget.NewButton("Отменить платёж", func() {
 		var cancelled struct{ Reply string }
 		run("cancel", map[string]any{}, &cancelled, func() {
+			d.Status = "cancelled"
 			box.Hide()
 			message("ChaCha", cancelled.Reply)
 		})
 	})
-	request := widget.NewButton("Подтвердить по SMS", func() {
+	request := primary("Подтвердить по SMS", func() {
 		var sms struct{ MaskedPhone, Message, DemoSmsCode string }
 		run("request-sms", map[string]any{}, &sms, func() {
 			if sms.DemoSmsCode != "" {
@@ -267,6 +223,7 @@ func (a *serverAgent) showPayment(d serverDraft, message func(string, string)) {
 			} else {
 				status.SetText(sms.Message)
 			}
+			d.Status = "sms_sent"
 			otp.Show()
 			confirm.Show()
 		})
@@ -280,6 +237,6 @@ func (a *serverAgent) showPayment(d serverDraft, message func(string, string)) {
 		otp.Show()
 		confirm.Show()
 	}
-	box.Resize(fyne.NewSize(660, 480))
+	box.Resize(fyne.NewSize(630, 650))
 	box.Show()
 }

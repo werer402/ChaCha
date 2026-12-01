@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -71,24 +70,21 @@ func main() {
 		preferences = bundleSettings(preferences, *bundle)
 	}
 	desktop := app.NewWithID("com.chacha.hackathon.desktop")
-	desktop.Settings().SetTheme(theme.DefaultTheme())
+	desktop.Settings().SetTheme(chachaTheme{theme.DefaultTheme()})
 	window := desktop.NewWindow("ChaCha · Бизнес-банк")
-	window.Resize(fyne.NewSize(1180, 765))
+	window.Resize(fyne.NewSize(1320, 810))
 	window.CenterOnScreen()
-	if *backend != "" {
-		ctx, cancel := context.WithCancel(context.Background())
-		server, serverErr := newServerAgent(ctx, window, *backend, *clientID)
-		if serverErr != nil {
-			cancel()
-			fmt.Fprintln(os.Stderr, serverErr)
-			os.Exit(1)
-		}
-		window.SetOnClosed(cancel)
-		window.SetContent(server.content())
-		window.ShowAndRun()
-		return
-	}
 	screen := newDesktop(engine, window, *path, preferences)
+	screen.serverClientID = *clientID
+	address := *backend
+	if address == "" {
+		address = preferences.AgentURL
+	}
+	if address != "" {
+		if connectionErr := screen.connectAgent(address); connectionErr != nil {
+			dialog.ShowError(connectionErr, window)
+		}
+	}
 	window.SetContent(screen.content())
 	window.SetOnClosed(screen.close)
 	if err != nil {

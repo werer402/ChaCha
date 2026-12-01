@@ -35,6 +35,15 @@ type Desktop struct {
 	cancel          context.CancelFunc
 	recorder        *audioCapture
 	cancelRecording chan struct{}
+	server          *serverAgent
+	serverClientID  int
+	nav             map[string]*widget.Button
+	workspace       *widget.Label
+	serverTemplates map[string]serverTemplate
+	remote          *remoteWorkspace
+	remoteErr       string
+	remoteLoading   bool
+	showLocalBank   map[string]bool
 }
 
 var pages = []string{"Обзор", "Документы", "Карты", "Счета", "Контрагенты", "Сервисы", "Налоги", "Поиск", "Помощь"}
@@ -42,7 +51,7 @@ var pages = []string{"Обзор", "Документы", "Карты", "Счет
 func newDesktop(engine *Engine, win fyne.Window, path string, settings Settings) *Desktop {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Desktop{engine: engine, win: win, config: path, settings: settings,
-		current: engine.snapshot(), page: pages[0], ctx: ctx, cancel: cancel}
+		current: engine.snapshot(), page: pages[0], ctx: ctx, cancel: cancel, showLocalBank: make(map[string]bool)}
 }
 
 func (d *Desktop) org() *Organization {
@@ -52,29 +61,42 @@ func (d *Desktop) org() *Organization {
 func (d *Desktop) content() fyne.CanvasObject {
 	d.root = container.NewStack()
 	d.status = widget.NewLabel("Симулятор банка · синтетические данные")
-	d.mode = widget.NewLabel("Локальный помощник")
+	d.mode = widget.NewLabel(d.modeLabel())
 	d.prompt = widget.NewMultiLineEntry()
 	d.prompt.SetMinRowsVisible(2)
-	d.prompt.SetPlaceHolder("Например, «Покажи баланс»")
+	d.prompt.SetPlaceHolder("Что подготовить или проверить?")
 	d.messages = container.NewVBox()
 	d.scroll = container.NewVScroll(d.messages)
-	d.scroll.SetMinSize(fyne.NewSize(305, 340))
+	d.scroll.SetMinSize(fyne.NewSize(350, 260))
 	d.send = widget.NewButtonWithIcon("Отправить", theme.MailSendIcon(), d.sendChat)
 	d.send.Importance = widget.HighImportance
 	d.mic = widget.NewButton("Микрофон", d.toggleRecording)
 
-	d.message("ChaCha", "Помогу найти платёж, проверить остаток или подготовить перевод.")
+	d.message("ChaCha", "Могу найти операцию, подготовить платёж или объяснить, каких данных не хватает.")
 	quick := container.NewGridWithColumns(3,
 		widget.NewButton("Баланс", func() { d.prompt.SetText("Покажи баланс") }),
-		widget.NewButton("Платёж", func() { d.prompt.SetText("Найди последний платёж") }),
-		widget.NewButton("Прогноз", func() { d.prompt.SetText("Хватит ли денег до конца месяца?") }))
+		widget.NewButton("Платёж", func() {
+			if d.server == nil {
+				d.prompt.SetText("Оплати ПакПрому 150 BYN за упаковку")
+				return
+			}
+			d.prompt.SetText("Переведи 150 BYN Николаю Петровичу")
+		}),
+		widget.NewButton("Шаблоны", func() {
+			if d.server == nil {
+				d.navigate("Документы")
+				d.message("ChaCha", "Для автозаполнения шаблонов укажите адрес сервера агента в настройках.")
+				return
+			}
+			d.prompt.SetText("Заполни данные в шаблонных документах")
+		}))
 
-	assistant := container.NewBorder(
-		container.NewVBox(title("ChaCha AI"), d.mode, widget.NewSeparator()),
-		container.NewVBox(widget.NewSeparator(), quick, d.prompt, container.NewHBox(d.mic, layout.NewSpacer(), d.send)),
-		nil, nil, d.scroll)
-	split := container.NewHSplit(d.root, container.NewPadded(assistant))
-	split.Offset = 0.63
+	assistant := tile(surface, 17, container.NewBorder(
+		container.NewVBox(display("Ассистент", 23, ink), d.mode, widget.NewSeparator()),
+		container.NewVBox(quick, d.prompt, container.NewHBox(d.mic, layout.NewSpacer(), d.send)),
+		nil, nil, d.scroll))
+	split := container.NewHSplit(d.root, assistant)
+	split.Offset = 0.57
 
 	names := make([]string, 0, len(d.current.Organizations))
 	for _, org := range d.current.Organizations {
@@ -83,15 +105,46 @@ func (d *Desktop) content() fyne.CanvasObject {
 	org := widget.NewSelect(names, nil)
 	org.SetSelected(d.org().Name)
 	org.OnChanged = d.selectOrganization
-	header := container.NewBorder(nil, nil, title("ChaCha · Бизнес-банк"), container.NewHBox(widget.NewLabel("Организация"), container.NewGridWrap(fyne.NewSize(175, 36), org)), nil)
-	bar := container.NewBorder(nil, nil, d.status, widget.NewButtonWithIcon("Настройки", theme.SettingsIcon(), d.editSettings), nil)
-	left := container.NewVBox()
-	for _, name := range pages {
-		left.Add(widget.NewButton(name, func() { d.navigate(name) }))
+	d.workspace = widget.NewLabel("")
+	header := tile(surface, 14, container.NewBorder(nil, nil,
+		container.NewVBox(display("ChaCha", 26, accent), d.workspace),
+		container.NewHBox(container.NewGridWrap(fyne.NewSize(210, 38), org),
+			widget.NewButtonWithIcon("Настройки", theme.SettingsIcon(), d.editSettings)), nil))
+	d.status.SetText("Демонстрационная среда")
+	icons := []fyne.Resource{theme.HomeIcon(), theme.DocumentIcon(), theme.ComputerIcon(), theme.FolderIcon(),
+		theme.AccountIcon(), theme.GridIcon(), theme.InfoIcon(), theme.SearchIcon(), theme.QuestionIcon()}
+	d.nav = make(map[string]*widget.Button, len(pages))
+	left := container.NewVBox(title("Разделы банка"))
+	for index, name := range pages {
+		button := widget.NewButtonWithIcon(name, icons[index], func() { d.navigate(name) })
+		button.Alignment = widget.ButtonAlignLeading
+		d.nav[name] = button
+		left.Add(button)
 	}
+	d.refreshServerWorkspace()
 	d.render()
-	return container.NewPadded(container.NewBorder(
-		container.NewVBox(header, widget.NewSeparator()), container.NewVBox(widget.NewSeparator(), bar), left, nil, split))
+	return container.NewPadded(container.NewBorder(header, d.status,
+		tile(surface, 14, container.NewGridWrap(fyne.NewSize(166, left.MinSize().Height), left)), nil, split))
+}
+
+func (d *Desktop) modeLabel() string {
+	if d.server != nil {
+		return "Серверный контур · тестовый клиент"
+	}
+	return "Локальный контур"
+}
+
+func (d *Desktop) connectAgent(address string) error {
+	if address == "" {
+		d.server = nil
+		return nil
+	}
+	server, err := newServerAgent(d.ctx, d.win, address, d.serverClientID)
+	if err != nil {
+		return err
+	}
+	d.server = server
+	return nil
 }
 
 func (d *Desktop) close() {
@@ -117,12 +170,17 @@ func (d *Desktop) selectOrganization(name string) {
 			d.close()
 			d.ctx, d.cancel = context.WithCancel(context.Background())
 			d.epoch++
+			if d.server != nil {
+				_ = d.connectAgent(d.server.base)
+			}
+			d.resetServerWorkspace()
+			d.refreshServerWorkspace()
 			d.current = *result.Snapshot
 			d.history = ""
 			d.messages.Objects = nil
 			d.message("ChaCha", "Вы работаете от имени "+name+".")
 			d.prompt.SetText("")
-			d.mode.SetText("Локальный помощник")
+			d.mode.SetText(d.modeLabel())
 			d.send.Enable()
 			d.mic.SetText("Микрофон")
 			d.mic.Enable()
@@ -154,7 +212,11 @@ func (d *Desktop) act(a Action) (Result, error) {
 func (d *Desktop) message(who, text string, extra ...fyne.CanvasObject) {
 	items := []fyne.CanvasObject{widget.NewLabelWithStyle(who, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), wrapped(text)}
 	items = append(items, extra...)
-	d.messages.Add(container.NewVBox(items...))
+	fill := background
+	if who == "Вы" {
+		fill = tint
+	}
+	d.messages.Add(tile(fill, 12, container.NewVBox(items...)))
 	d.scroll.ScrollToBottom()
 }
 
@@ -165,6 +227,10 @@ func (d *Desktop) sendChat() {
 	}
 	if len([]rune(text)) > 800 {
 		dialog.ShowError(fmt.Errorf("сократите запрос до 800 символов"), d.win)
+		return
+	}
+	if d.server != nil {
+		d.sendRemote(text)
 		return
 	}
 	org := d.org()
@@ -189,7 +255,7 @@ func (d *Desktop) sendChat() {
 			d.send.Enable()
 			if err != nil {
 				d.message("ChaCha", err.Error())
-				d.mode.SetText("Локальный помощник")
+				d.mode.SetText(d.modeLabel())
 				return
 			}
 			d.mode.SetText(reply.Mode)

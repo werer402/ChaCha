@@ -307,6 +307,12 @@ func (d *Desktop) editSettings() {
 		fields = append(fields, widget.NewFormItem(label, entry))
 		return entry
 	}
+	address := d.settings.AgentURL
+	if d.server != nil {
+		address = d.server.base
+	}
+	agentURL := add("Сервер агента (пусто — локально)", address)
+	taxURL := add("BiTax · HTTPS-адрес", d.settings.TaxPortalURL)
 	llamaBinary := add("Файл llama-cli", d.settings.LlamaBinary)
 	llamaModel := add("Веса Qwen (.gguf)", d.settings.LlamaModel)
 	modelTimeout := add("Тайм-аут Qwen, с", strconv.Itoa(d.settings.LlamaTimeout))
@@ -316,20 +322,44 @@ func (d *Desktop) editSettings() {
 	strict := widget.NewCheck("Требовать ответ Qwen (без деморежима)", nil)
 	strict.SetChecked(d.settings.StrictModel)
 	fields = append(fields, widget.NewFormItem("", strict))
-	d.form("Офлайн-модели", "Сохранить", fields, func() error {
+	d.form("Подключение и модели", "Сохранить", fields, func() error {
 		modelSeconds, errModel := strconv.Atoi(strings.TrimSpace(modelTimeout.Text))
 		voiceSeconds, errVoice := strconv.Atoi(strings.TrimSpace(voiceTimeout.Text))
 		if errModel != nil || errVoice != nil {
 			return fmt.Errorf("тайм-ауты указываются целыми числами")
 		}
 		value := Settings{
-			LlamaBinary: strings.TrimSpace(llamaBinary.Text), LlamaModel: strings.TrimSpace(llamaModel.Text),
+			TaxPortalURL: strings.TrimSpace(taxURL.Text),
+			AgentURL:     strings.TrimSpace(agentURL.Text),
+			LlamaBinary:  strings.TrimSpace(llamaBinary.Text), LlamaModel: strings.TrimSpace(llamaModel.Text),
 			WhisperBinary: strings.TrimSpace(whisperBinary.Text), WhisperModel: strings.TrimSpace(whisperModel.Text),
 			LlamaTimeout: modelSeconds, VoiceTimeout: voiceSeconds, StrictModel: strict.Checked,
 		}
+		current := d.server
+		if value.AgentURL != address {
+			if err := d.connectAgent(value.AgentURL); err != nil {
+				return err
+			}
+		}
 		if err := writeSettings(d.config, value); err != nil {
+			if d.server != current && d.server != nil {
+				d.server.cancel()
+			}
+			d.server = current
 			return err
 		}
+		if d.server != current {
+			if current != nil {
+				current.cancel()
+			}
+			d.resetServerWorkspace()
+			d.refreshServerWorkspace()
+			d.history = ""
+			d.messages.Objects = nil
+			d.message("ChaCha", "Подключение изменено. Можно начать новый диалог.")
+			d.send.Enable()
+		}
+		d.mode.SetText(d.modeLabel())
 		d.settings = value
 		d.status.SetText("Настройки сохранены")
 		d.render()

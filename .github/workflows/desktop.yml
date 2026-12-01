@@ -27,10 +27,10 @@ jobs:
         run: |
           (cd desktop && go test -tags ci ./...)
           mkdir -p dist/linux-demo/{app,docs,runtime}
-          (cd desktop && go build -trimpath -ldflags "-s -w" -o ../dist/linux-demo/app/ChaCha .)
+          (cd desktop && go build -buildvcs=false -trimpath -ldflags "-s -w" -o ../dist/linux-demo/app/ChaCha .)
           dist/linux-demo/app/ChaCha -self-test
           xvfb-run -a bash -c '
-            dist/linux-demo/app/ChaCha >dist/window.log 2>&1 &
+            dist/linux-demo/app/ChaCha -backend http://127.0.0.1:8000 >dist/window.log 2>&1 &
             pid=$!
             trap "kill $pid 2>/dev/null || true" EXIT
             sleep 3

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 )
 
 type Settings struct {
+	TaxPortalURL  string `json:"tax_portal_url,omitempty"`
+	AgentURL      string `json:"agent_url,omitempty"`
 	LlamaBinary   string `json:"llama_binary"`
 	LlamaModel    string `json:"llama_model"`
 	LlamaTimeout  int    `json:"llama_timeout_seconds"`
@@ -55,6 +58,12 @@ func loadSettings(path string) (Settings, error) {
 }
 
 func validateSettings(settings Settings) error {
+	if settings.TaxPortalURL != "" {
+		port, err := url.Parse(settings.TaxPortalURL)
+		if err != nil || port.Scheme != "https" || port.Hostname() == "" || port.User != nil {
+			return errors.New("для налогового сервиса нужен полный HTTPS-адрес")
+		}
+	}
 	if settings.LlamaTimeout < 1 || settings.LlamaTimeout > 300 || settings.VoiceTimeout < 1 || settings.VoiceTimeout > 300 {
 		return errors.New("укажите тайм-ауты от 1 до 300 секунд")
 	}

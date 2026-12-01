@@ -25,6 +25,45 @@ func refs(query string) []string {
 }
 
 var documentID = regexp.MustCompile(`(?i)(ПП|ЗА)-[0-9a-f]{4,8}`)
+var localWriteCommand = regexp.MustCompile("(?i)^(переведи|перевести|перешли|переслать|пополни|пополнить|заплати|оплати|оплатить|отправь|подготовь плат[её]ж|повтори|повторить)([[:space:][:punct:]]|$)")
+var localRecipientFill = regexp.MustCompile("(?i)(^|[[:space:]])(поставщику|контрагенту|деньги|плат[её]ж|последний|для|сумму|на|по|унп|ооо|ип)([[:space:]]|$)")
+
+func localWriteParty(org *Organization, query string) *Counterparty {
+	parts := strings.Split(query, " — уточнение: ")
+	var recipient string
+	for _, part := range parts {
+		before, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(part)), " за ")
+		before = localWriteCommand.ReplaceAllString(before, "")
+		before = numericAmount.ReplaceAllString(before, " ")
+		for _, p := range org.Parties {
+			if before == strings.ToLower(p.UNP) {
+				return namedParty(org, p.UNP)
+			}
+		}
+		before = numberTokens.ReplaceAllString(before, " ")
+		for previous := ""; previous != before; {
+			previous = before
+			before = localRecipientFill.ReplaceAllString(before, " ")
+		}
+		before = strings.Trim(strings.Join(strings.Fields(before), " "), " «».,:!?")
+		if before != "" {
+			recipient = before
+		}
+	}
+	var candidates []*Counterparty
+	for index := range org.Parties {
+		p := &org.Parties[index]
+		name := strings.ToLower(p.Name)
+		if recipient == name || recipient == name+"у" || recipient == name+"ю" {
+			candidates = append(candidates, p)
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	return nil
+}
+
 var negativeAmount = regexp.MustCompile(`(^|[[:space:]])-[[:space:]]*[0-9]`)
 
 func includes(text string, options ...string) bool {
@@ -51,9 +90,9 @@ func fallback(query string, org *Organization) Intent {
 		intent.Op = "forecast"
 	case includes(q, "повтори", "повторить"):
 		intent.Op = "repeat"
-	case includes(q, "переведи", "перевести", "пополни", "пополнить") && includes(q, "карт"):
+	case includes(q, "переведи", "перевести", "перешли", "пополни", "пополнить") && includes(q, "карт"):
 		intent.Op = "card"
-	case includes(q, "оплати", "оплатить", "подготовь платеж", "подготовь платёж", "переведи поставщ"):
+	case localWriteCommand.MatchString(q):
 		intent.Op = "payment"
 	case includes(q, "статус", "платёж прош", "платеж прош", "исполнен") || documentID.MatchString(q):
 		intent.Op = "latest"
@@ -161,6 +200,16 @@ func chat(ctx context.Context, e *Engine, settings Settings, input ChatInput) (R
 		intent = fallback(fullQuery, org)
 		mode = "Демо-режим · встроенные сценарии"
 	}
+	local := fallback(fullQuery, org)
+	switch {
+	case localWriteCommand.MatchString(fullQuery) && (local.Op == "payment" || local.Op == "card" || local.Op == "repeat"):
+		intent = local
+	case intent.Op == "payment" || intent.Op == "card" || intent.Op == "repeat":
+		intent = local
+		if intent.Op == "payment" || intent.Op == "card" || intent.Op == "repeat" {
+			intent = Intent{Op: "unknown"}
+		}
+	}
 	result, err := runIntent(e, org, intent, fullQuery)
 	result.Mode = mode
 	if result.Snapshot == nil {
@@ -266,6 +315,12 @@ func runIntent(e *Engine, org *Organization, i Intent, query string) (Result, er
 	case "history", "latest", "repeat":
 		p := namedParty(org, i.Target)
 		id := documentID.FindString(query)
+		if i.Op == "repeat" && id == "" {
+			p = localWriteParty(org, query)
+			if p == nil {
+				return Result{Text: "Чей платёж повторить? Укажите полное имя контрагента или номер документа.", NeedsClarification: true}, nil
+			}
+		}
 		if i.Target != "" && p == nil && id == "" {
 			return Result{Text: "Уточните контрагента или откройте «Документы» для поиска по названиям.", NeedsClarification: true}, nil
 		}
@@ -307,9 +362,9 @@ func runIntent(e *Engine, org *Organization, i Intent, query string) (Result, er
 			action.Op = "prepare_card"
 			action.Target = c.ID
 		} else {
-			p := namedParty(org, i.Target)
+			p := localWriteParty(org, query)
 			if p == nil || strings.TrimSpace(i.Purpose) == "" {
-				return Result{Text: "Укажите название получателя, сумму и назначение, например «Оплати ПакПрому 150 BYN за упаковку».", NeedsClarification: true}, nil
+				return Result{Text: "Проверьте полное имя получателя в разделе «Контрагенты» и укажите назначение. Например, «Оплати ПакПрому 150 BYN за упаковку».", NeedsClarification: true}, nil
 			}
 			action.Op, action.Target, action.Purpose = "prepare_payment", p.ID, i.Purpose
 		}

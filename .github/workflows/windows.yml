@@ -32,6 +32,17 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & dist/ChaCha.exe -help
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $demo = Start-Process dist/ChaCha.exe -ArgumentList "-no-browser", "-listen", "127.0.0.1:8090" -PassThru
+          try {
+            $ready = $null
+            for ($attempt=0; $attempt -lt 12 -and !$ready; $attempt++) {
+              try { $ready = Invoke-RestMethod http://127.0.0.1:8090/api/bootstrap -TimeoutSec 2 }
+              catch { Start-Sleep -Seconds 1 }
+            }
+            if ($ready.snapshot.Active -ne "vector") { throw "ChaCha.exe did not serve its demo data" }
+          } finally {
+            if (!$demo.HasExited) { Stop-Process -Id $demo.Id }
+          }
           Copy-Item MODEL_SETUP.md, README.md, chacha.settings.example.json, requirements-voice.txt, voice_server.py dist/
           Compress-Archive dist/* ChaCha-Windows-x64.zip
           $hash = (Get-FileHash dist/ChaCha.exe -Algorithm SHA256).Hash.ToLowerInvariant()

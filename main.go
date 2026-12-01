@@ -59,6 +59,9 @@ func loadSettings(path string) (Settings, error) {
 	if settings.OllamaModel == "" || settings.OllamaTimeout < 1 || settings.OllamaTimeout > 300 || settings.VoiceTimeout < 1 || settings.VoiceTimeout > 300 {
 		return settings, errors.New("укажите модель и тайм-ауты от 1 до 300 секунд")
 	}
+	if strings.Contains(strings.ToLower(settings.OllamaModel), "cloud") {
+		return settings, errors.New("укажите локальный тег модели Ollama без cloud")
+	}
 	for _, endpoint := range []string{settings.OllamaURL, settings.VoiceURL} {
 		address, err := url.Parse(endpoint)
 		if err != nil || address.Scheme != "http" || address.User != nil || address.Port() == "" || address.RawQuery != "" || address.Fragment != "" || (address.Path != "" && address.Path != "/") {

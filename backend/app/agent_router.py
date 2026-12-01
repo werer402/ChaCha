@@ -22,6 +22,8 @@ from .schemas import (
     AgentConfirmSmsRequest,
     AgentConfirmSmsResponse,
     AgentSmsRequest,
+    ApiCallTrace,
+    ExecutionTrace,
     AuditEntry,
     DocumentStatus,
     FaultConfig,
@@ -173,33 +175,46 @@ def create_agent_and_demo_router(
             amount = attrs.get("COMMON_COLUMNS_AMOUNT", "0.00")
             cp_name = attrs.get("COMMON_COLUMNS_CONTRAGENT", "")
 
+            balance_request_id = str(uuid.uuid4())
             bal_resp = await client.get(
                 f"/api/v1/accounts/{acc_num}/balance",
                 headers={
                     "Authorization": DEMO_JWT,
-                    "X-Request-ID": str(uuid.uuid4()),
+                    "X-Request-ID": balance_request_id,
                     "X-Session-ID": body.sessionId,
                 },
             )
-            updated_balance = bal_resp.json().get("balance", "0.00") if bal_resp.status_code == 200 else "0.00"
+            updated_balance = bal_resp.json().get("balance") if bal_resp.status_code == 200 else None
 
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "confirmed"
             ctx.pending_draft = None
 
         status_obj = DocumentStatus(**signed_doc["status"])
+        balance_note = (f"Остаток по данным банка: {updated_balance} BYN."
+                        if updated_balance is not None else "Платёж принят в симуляторе. Остаток сейчас недоступен, проверьте его позже в разделе «Счета».")
+        sign_path = f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/sign"
+        balance_path = f"/api/v1/accounts/{acc_num}/balance"
+        ctx.last_trace = ExecutionTrace(
+            intent="payment_confirmed", engine="bank-api",
+            facts=[f"Документ #{body.documentId}, {cp_name}, {amount} BYN. Статус API: «{status_obj.name}»."] +
+                  ([balance_note] if updated_balance is not None else []),
+            gaps=[balance_note] if updated_balance is None else [],
+            decisionReason="Банк принял платёж в симуляторе после проверки одноразового кода.",
+            apiCalls=[
+                ApiCallTrace(step=1, method="POST", path=sign_path, requestId=req_id, statusCode=200,
+                             durationMs=sign_resp.elapsed.total_seconds() * 1000, summary=f"POST /sign → HTTP 200"),
+                ApiCallTrace(step=2, method="GET", path=balance_path, requestId=balance_request_id, statusCode=bal_resp.status_code,
+                             durationMs=bal_resp.elapsed.total_seconds() * 1000, summary=f"GET /balance → HTTP {bal_resp.status_code}"),
+            ],
+        )
         return AgentConfirmSmsResponse(
             sessionId=body.sessionId,
             documentId=body.documentId,
             status=status_obj,
-            updatedBalance=updated_balance,
+            updatedBalance=updated_balance if updated_balance is not None else "—",
             accountNumber=acc_num,
-            reply=(
-                f"Документ **#{body.documentId}** ({cp_name}, {amount} BYN) успешно подписан SMS-кодом и переведён в статус "
-                f"**«{status_obj.name}»**.\n\n"
-                f"• Актуальный остаток на счёте `{acc_num}`: **{updated_balance} BYN**\n"
-                "• Примечание СДБО: «Принят банком» означает приём в АБС и формирование сообщения ISO 20022 MX `pain.001` для системы BISS (зачисление получателю происходит после межбанковского расчёта)."
-            ),
+            reply=f"Документ #{body.documentId} ({cp_name}, {amount} BYN) подтверждён SMS-кодом. Статус в симуляторе «{status_obj.name}».\n\n{balance_note}",
             steps=["USER_CONFIRMED", f"POST /documents/{body.documentId}/sign (OTP_SMS)", "GET /balance"],
         )
 

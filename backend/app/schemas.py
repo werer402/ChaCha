@@ -147,6 +147,7 @@ class AgentChatResponse(BaseModel):
     steps: list[str] = Field(default_factory=list)
     footnote: str | None = None
     draft: AgentDraftCard | None = None
+    repeatPrompt: str | None = None
     templateDrafts: list[TemplateDraft] = Field(default_factory=list)
     trace: ExecutionTrace
     tag: str = "Диалог"

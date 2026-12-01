@@ -201,6 +201,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.assertIsNone(neg.json()["draft"])
         self.assertEqual(neg.json()["trace"]["intent"], "invalid_params")
 
+        import datetime as dt
+        self.app.state.orchestrator.demo_date = dt.date(2026, 12, 1)
         # 3. Forecast for low-balance client 2000000022 (18 BYN) -> detects deficit, and explainability separates facts vs assumptions!
         fc_gap = self.client.post(
             "/api/agent/chat",

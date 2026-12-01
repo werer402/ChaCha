@@ -142,3 +142,33 @@ class WorkflowTests(unittest.TestCase):
                           "Переведи 100 000 000 BYN Николаю Петровичу"):
                 _, result = self.workflow(client, query)
                 self.assertIsNone(result["draft"], query)
+
+    def test_search_result_can_repeat_exact_document_and_trace_confirmed_payment(self):
+        with self.start() as client:
+            _, found = self.workflow(client, "Найди последний платёж ООО Альфа")
+            self.assertIn("840", found["reply"])
+            self.assertTrue(found["repeatPrompt"].startswith("Повтори платёж #"))
+            _, draft_result = self.workflow(client, found["repeatPrompt"])
+            draft = draft_result["draft"]
+            self.assertEqual(draft["amount"], "840.50")
+            self.assertEqual(draft["counterpartyName"], "ООО Альфа")
+            params = {"sessionId": "workflow", "clientId": CLIENT, "documentId": draft["documentId"]}
+            code = client.post("/api/agent/request-sms", json=params).json()["demoSmsCode"]
+            client.post("/api/demo/faults", json={"balance500": True})
+            confirmed = client.post("/api/agent/confirm-sms", json={**params, "smsCode": code}).json()
+            self.assertEqual(confirmed["updatedBalance"], "—")
+            self.assertIn("Остаток сейчас недоступен", confirmed["reply"])
+            _, why = self.workflow(client, "Почему ты так решил?")
+            self.assertIn("500", why["reply"])
+            self.assertIn("после проверки одноразового кода", why["reply"])
+            events = client.get("/api/audit/logs", params={"sessionId": "workflow"}).json()
+            self.assertTrue(any(event["eventType"] == "USER_CONFIRMED" for event in events))
+
+    def test_demo_model_policy_uses_loopback_or_explicit_origin(self):
+        from app.agent_orchestrator import planner_allowed
+        with patch.dict("os.environ", {"CHACHA_TRUSTED_MODEL_ORIGIN": "https://trusted.example:8443"}):
+            self.assertTrue(planner_allowed("http://127.0.0.1:8081/v1"))
+            self.assertTrue(planner_allowed("https://trusted.example:8443/v1"))
+            self.assertFalse(planner_allowed("https://public.example/v1"))
+            self.assertFalse(planner_allowed("https://trusted.example:443/v1"))
+            self.assertFalse(planner_allowed("http://localhost@public.example/v1"))

@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,7 +21,6 @@ from .document_templates import TEMPLATES, template_fields
 from .progress import progress
 from .payment_input import PAYMENT_QUERY, resolve_payee, split_payment
 from .llm_config import LlmConfigStore
-from .llm_react_agent import run_claude_react_turn
 from .schemas import (
     AgentChatResponse,
     AgentDraftCard,
@@ -45,6 +45,7 @@ class SessionContext:
     partial_amount: decimal.Decimal | None = None
     partial_recipient: str | None = None
     partial_purpose: str | None = None
+    search_period: tuple[str | None, str | None] = (None, None)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     history: list[dict[str, str]] = field(default_factory=list)
 
@@ -163,6 +164,19 @@ OLLAMA_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def planner_allowed(address: str) -> bool:
+    """Only allow loopback or an explicitly configured origin inside the trusted contour."""
+    try:
+        url = urlsplit(address)
+        origin = f"{url.scheme}://{url.netloc}".lower()
+        trusted = os.getenv("CHACHA_TRUSTED_MODEL_ORIGIN", "").rstrip("/").lower()
+        return (url.scheme in {"http", "https"} and not url.username and not url.password
+                and not url.query and not url.fragment
+                and (url.hostname in {"127.0.0.1", "::1", "localhost"} or bool(trusted and trusted == origin)))
+    except ValueError:
+        return False
+
+
 class BankInternalClient:
     """Calls Mock Bank API over real ASGI HTTP transport so every call has real headers, status codes, and audit logs."""
 
@@ -194,6 +208,8 @@ class BankInternalClient:
             progress("Проверяю справочник контрагентов")
         elif resource == "balance":
             progress("Проверяю остаток на счёте")
+        elif method == "GET" and resource == "documents":
+            progress("Проверяю историю операций")
         elif method == "POST" and resource == "documents":
             progress("Создаю платёжный черновик")
         elif method == "PATCH":
@@ -242,6 +258,10 @@ class AgentOrchestrator:
         self.qwen_url = (os.getenv("CHACHA_MODEL_BASE_URL") or os.getenv("CHACHA_QWEN_BASE_URL", "")).rstrip("/")
         self.qwen_model = os.getenv("CHACHA_MODEL_NAME") or os.getenv("CHACHA_QWEN_MODEL", "qwen3")
         self.qwen_key = os.getenv("CHACHA_MODEL_API_KEY") or os.getenv("CHACHA_QWEN_API_KEY", "")
+        # A rejected model address must not turn into a different external provider.
+        self.model_blocked = not planner_allowed(self.qwen_url or self.ollama_url)
+        demo_date = os.getenv("CHACHA_DEMO_DATE")
+        self.demo_date = dt.date.fromisoformat(demo_date) if demo_date else None
         self.sessions: dict[str, SessionContext] = {}
 
     def get_session(self, session_id: str, client_id: int) -> SessionContext:
@@ -252,6 +272,8 @@ class AgentOrchestrator:
         return ctx
 
     async def ollama_status(self) -> dict[str, Any]:
+        if not planner_allowed(self.ollama_url):
+            return {"connected": False, "ready": False, "availableModels": []}
         try:
             async with httpx.AsyncClient(timeout=1.2) as client:
                 resp = await client.get(f"{self.ollama_url}/api/tags")
@@ -278,6 +300,8 @@ class AgentOrchestrator:
         }
 
     async def _try_ollama_tool_plan(self, message: str, ctx: SessionContext) -> tuple[str, dict[str, Any]] | None:
+        if self.model_blocked:
+            return None
         if self.qwen_url:
             model_tag = self.qwen_model
         else:
@@ -292,8 +316,6 @@ class AgentOrchestrator:
             "Никогда не придумывай суммы, УНП или получателей, если пользователь их не назвал."
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-        for prev in ctx.history[-4:]:
-            msgs.append(prev)
         msgs.append({"role": "user", "content": message})
 
         for attempt in range(2):
@@ -491,40 +513,16 @@ class AgentOrchestrator:
                 tagStyle="warning",
             )
 
-        # 3. Priority 1: OpenAI-compatible ReAct Agent (claude-sonnet-4-6 via xerosharc.site/v1)
-        if self.llm_config.has_valid_key and not (self.qwen_url or template_request or payment_request or repeat_request or ctx.awaiting_slot):
-            try:
-                claude_resp = await run_claude_react_turn(
-                    llm_config=self.llm_config,
-                    bank_client=bank,
-                    ctx=ctx,
-                    trace=trace,
-                    audit=self.audit,
-                    user_message=text,
-                    preferred_account=preferred_account,
-                )
-                if claude_resp is not None:
-                    ctx.awaiting_slot = None
-                    ctx.last_trace = claude_resp.trace
-                    ctx.history.extend(
-                        [{"role": "user", "content": text}, {"role": "assistant", "content": claude_resp.reply}]
-                    )
-                    return claude_resp
-            except Exception as exc:
-                self.audit.log(
-                    "LLM_FALLBACK",
-                    f"Сбой вызова внешнего LLM ({self.llm_config.model}): {str(exc)[:140]} → переход на резервный контур",
-                    session_id=session_id,
-                    client_id=client_id,
-                )
-                trace.apiCalls.clear()
-
         # 4. Handle continuation of multi-turn slot-filling if awaiting_slot is active
         if ctx.awaiting_slot and not template_request and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|покажи|найди|история|повтори)\b", lower):
             slot_mode = ctx.awaiting_slot
             if slot_mode == "search_counterparty":
                 ctx.awaiting_slot = None
-                resp = await self._exec_search_transactions(bank, ctx, trace, counterparty_hint=text, preferred_account=preferred_account)
+                date_from, date_to = ctx.search_period
+                resp = await self._exec_search_transactions(
+                    bank, ctx, trace, counterparty_hint=text, date_from=date_from, date_to=date_to,
+                    preferred_account=preferred_account)
+
                 ctx.last_trace = resp.trace
                 return resp
             if slot_mode == "repeat_counterparty":
@@ -547,6 +545,12 @@ class AgentOrchestrator:
             trace.engine = "guarded-nlu-router"
             progress("Выполняю встроенный сценарий")
             resp = await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
+        elif (repeat_request or self._explicit_search(text)) and (
+            ollama_plan is None or ollama_plan[0] != ("repeat_last_payment" if repeat_request else "search_transactions")
+        ):
+            trace.engine = "guarded-nlu-router"
+            progress("Выполняю встроенный сценарий")
+            resp = await self._route_deterministic(text, bank, ctx, trace, preferred_account)
         elif ollama_plan is not None:
             tool_name, tool_args = ollama_plan
             trace.engine = f"openai-compatible ({self.qwen_model})" if self.qwen_url else f"ollama ({self.ollama_model})"
@@ -584,13 +588,14 @@ class AgentOrchestrator:
         if tool_name == "repeat_last_payment" and re.search(r"повтор|продублир|такой\s+же", raw_text, re.I):
             return await self._route_deterministic(raw_text, bank, ctx, trace, preferred_account)
         if tool_name == "search_transactions":
+            date_from, date_to = self._extract_dates(raw_text.lower())
             return await self._exec_search_transactions(
                 bank,
                 ctx,
                 trace,
-                counterparty_hint=str(tool_args.get("counterparty", raw_text)),
-                date_from=tool_args.get("date_from"),
-                date_to=tool_args.get("date_to"),
+                counterparty_hint=raw_text,
+                date_from=date_from,
+                date_to=date_to,
                 preferred_account=preferred_account,
             )
         if tool_name == "fill_document_templates" and TEMPLATE_QUERY.search(raw_text):
@@ -709,20 +714,23 @@ class AgentOrchestrator:
         )
 
     @staticmethod
+    def _explicit_search(text: str) -> bool:
+        return bool(re.search(r"^\s*(?:найд\w*|покаж\w*|поищ\w*)\b.*(?:плат[её]ж|операци|транзакц|документ)", text, re.I))
+
+    @staticmethod
     def _extract_dates(lower: str) -> tuple[str | None, str | None]:
-        if "2025" in lower:
-            return "2025-01-01", "2025-12-31"
-        if "октябр" in lower:
-            return "2026-10-01", "2026-10-31"
-        if "ноябр" in lower:
-            return "2026-11-01", "2026-11-30"
-        if "декабр" in lower:
-            return "2026-12-01", "2026-12-31"
         iso = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", lower)
-        if len(iso) >= 2:
-            return iso[0], iso[1]
-        if len(iso) == 1:
-            return iso[0], None
+        if iso:
+            return iso[0], iso[-1]
+        year_match = re.search(r"\b(20\d{2})\b", lower)
+        year = int(year_match[1]) if year_match else dt.date.today().year
+        months = ("январ", "феврал", "март", "апрел", "мае", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр")
+        for month, name in enumerate(months, start=1):
+            if name in lower or (month == 5 and re.search(r"\bма[йя]\b", lower)):
+                last_day = calendar.monthrange(year, month)[1]
+                return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+        if year_match:
+            return f"{year}-01-01", f"{year}-12-31"
         return None, None
 
     @staticmethod
@@ -792,12 +800,11 @@ class AgentOrchestrator:
             sessionId=ctx.session_id,
             clientId=ctx.client_id,
             reply=(
-                f"Не удалось выполнить запрос {action_label}: банковский сервис временно вернул ошибку **{status_code}** "
-                f"({err_msg}).\n\n"
-                "**Что можно сделать:**\n"
-                "• Повторить запрос через минуту;\n"
-                "• Проверить доступность шлюза АБС (или отключить симуляцию ошибки 500 в «Пульте жюри»);\n"
-                "• Для срочного просмотра реквизитов открыть сохранённые карточки в разделе «Документы»."
+                f"Банк не вернул данные для шага «{action_label}» (HTTP {status_code}). {err_msg}\n\n"
+                + ("Попробуйте позже. Для демо проверьте переключатель сбоя в разделе «Помощь». "
+                   "Если ошибка произошла при платеже, посмотрите его статус в «Документах» перед повтором."
+                   if status_code >= 500 else
+                   "Проверьте реквизиты или период запроса. Для выбора записи откройте «Документы» или «Контрагенты».")
             ),
             steps=[c.summary for c in trace.apiCalls],
             footnote="При недоступности API агент явно сообщает о сбое и не додумывает финансовые данные.",
@@ -833,7 +840,7 @@ class AgentOrchestrator:
         doc_code, docs, doc_req_id = await bank.request(
             "GET", f"/api/v1/clients/{ctx.client_id}/documents", params=params
         )
-        if doc_code >= 500:
+        if doc_code != 200:
             return self._handle_api_error(ctx, trace, "истории документов", doc_code, docs)
 
         if not isinstance(docs, list) or len(docs) == 0:
@@ -869,12 +876,16 @@ class AgentOrchestrator:
 
         all_candidates = list({c["unp"]: c for c in ([*(cps if isinstance(cps, list) else []), *doc_parties]) if c.get("unp")}.values())
         matched_cps = self._match_counterparty_in_text(counterparty_hint, all_candidates)
-        entity_q = self._extract_non_stop_entity_query(counterparty_hint)
+        hint_without_dates = re.sub(
+            r"\b(?:20\d{2}(?:-\d{2}-\d{2})?|январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяе]|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*)\b",
+            "", counterparty_hint, flags=re.I)
+        entity_q = self._extract_non_stop_entity_query(hint_without_dates)
 
         # If user said "Найди мой последний платёж поставщику" without naming who, and there are multiple counterparties -> clarify!
-        if not matched_cps and not entity_q and len(doc_parties) > 1 and not (date_from or date_to):
+        if len(matched_cps) > 1 or (not matched_cps and not entity_q and len(doc_parties) > 1 and (not (date_from or date_to) or "поставщику" in counterparty_hint.lower())):
             names_list = ", ".join(f"**{p['name']}** (УНП {p['unp']})" for p in doc_parties)
             ctx.awaiting_slot = "search_counterparty"
+            ctx.search_period = (date_from, date_to)
             trace.intent = "clarify_counterparty"
             trace.facts.append(f"В истории клиента {ctx.client_id} найдено {len(docs)} операций по {len(doc_parties)} контрагентам.")
             trace.decisionReason = (
@@ -974,6 +985,7 @@ class AgentOrchestrator:
                 f"Скажите «Повтори платёж {cp_name}», чтобы подготовить черновик."
             ),
             trace=trace,
+            repeatPrompt=f"Повтори платёж #{latest['id']}" if latest["status"]["id"] in (17020, 17041) else None,
             tag=f"Поиск · {cp_name}",
             tagStyle="info",
         )
@@ -1001,15 +1013,18 @@ class AgentOrchestrator:
                 tagStyle="warning",
             )
 
-        # Step 1: Search history
+        # Exact source selected by the user or latest completed payment for a named counterparty.
+        source = re.search(r"#(\d{1,15})\b", counterparty_hint)
         doc_code, docs, _ = await bank.request(
-            "GET", f"/api/v1/clients/{ctx.client_id}/documents", params={"docType": "PAYDOCBY", "limit": 50}
+            "GET", f"/api/v1/clients/{ctx.client_id}/documents", params={"docType": "PAYDOCBY", "limit": 100}
         )
-        if doc_code >= 500:
+        if doc_code != 200:
             return self._handle_api_error(ctx, trace, "истории платежей для повтора", doc_code, docs)
+        docs = [doc for doc in docs if doc["status"]["id"] in (17020, 17041)
+                and (not source or doc["id"] == int(source[1]))]
 
-        if not isinstance(docs, list) or not docs:
-            trace.gaps.append("История платежей клиента пуста — нет базовой операции для повтора.")
+        if not docs:
+            trace.gaps.append("В выбранной истории нет исполненных платежей — нет базовой операции для повтора.")
             trace.decisionReason = "API /documents вернуло 0 записей; повтор невозможен без исходного платежа."
             return AgentChatResponse(
                 sessionId=ctx.session_id,
@@ -1033,6 +1048,8 @@ class AgentOrchestrator:
 
         repeat_recipient = re.sub(r"^(?:повтори(?:те)?|продублируй(?:те)?|такой\s+же)\s+(?:(?:последний|такой\s+же)\s+)?плат[её]ж\s*", "", counterparty_hint, flags=re.I)
         repeat_recipient, _, _, _ = split_payment(repeat_recipient)
+        if source and len(doc_parties) == 1:
+            repeat_recipient = doc_parties[0]["unp"]
         matched_cps = resolve_payee(repeat_recipient, doc_parties)
         entity_q = repeat_recipient
 
@@ -1365,7 +1382,7 @@ class AgentOrchestrator:
         balances: list[tuple[str, decimal.Decimal]] = []
         for acc in accounts:
             b_code, b_data, _ = await bank.request("GET", f"/api/v1/accounts/{acc}/balance")
-            if b_code >= 500:
+            if b_code != 200:
                 return self._handle_api_error(ctx, trace, f"баланса счёта {acc}", b_code, b_data)
             if b_code == 200:
                 dec = decimal.Decimal(str(b_data["balance"]))
@@ -1389,16 +1406,26 @@ class AgentOrchestrator:
                 tagStyle="info",
             )
 
-        # Fetch document history to estimate upcoming / regular expenses
+        today = self.demo_date or dt.date.today()
+        period_end = today.replace(day=1) - dt.timedelta(days=1)
+        period_start = period_end.replace(day=1)
+        filters = {"docType": "PAYDOCBY", "limit": 100}
         d_code, docs, _ = await bank.request(
-            "GET", f"/api/v1/clients/{ctx.client_id}/documents", params={"docType": "PAYDOCBY", "limit": 100}
+            "GET", f"/api/v1/clients/{ctx.client_id}/documents",
+            params={**filters, "dateFrom": period_start.isoformat(), "dateTo": period_end.isoformat()}
         )
-        if d_code >= 500:
+        if d_code != 200:
             return self._handle_api_error(ctx, trace, "истории списаний для прогноза", d_code, docs)
+        pending_code, pending_docs, _ = await bank.request(
+            "GET", f"/api/v1/clients/{ctx.client_id}/documents",
+            params={**filters, "statusId": 17010}
+        )
+        if pending_code != 200:
+            return self._handle_api_error(ctx, trace, "документов на подпись для прогноза", pending_code, pending_docs)
+        history_limited = len(docs) == 100 or len(pending_docs) == 100
 
-        today = dt.date.today()
         days_in_month = calendar.monthrange(today.year, today.month)[1]
-        days_remaining = max(1, days_in_month - today.day)
+        days_remaining = days_in_month - today.day
 
         pending_ready_sum = decimal.Decimal("0.00")
         executed_sum = decimal.Decimal("0.00")
@@ -1408,11 +1435,21 @@ class AgentOrchestrator:
             at = _doc_attrs(d)
             amt = decimal.Decimal(at.get("COMMON_COLUMNS_AMOUNT", "0") or "0")
             st_id = d.get("status", {}).get("id")
-            if st_id == 17010:
-                pending_ready_sum += amt
-            elif st_id in (17020, 17041):
+            if st_id in (17020, 17041):
                 executed_sum += amt
                 executed_count += 1
+
+        pending_ready_sum = sum(
+            (decimal.Decimal(_doc_attrs(doc).get("COMMON_COLUMNS_AMOUNT", "0") or "0") for doc in pending_docs),
+            decimal.Decimal("0"),
+        )
+
+        if history_limited:
+            trace.gaps.append("Выборка достигла лимита 100 документов. Итоговый прогноз по неполной истории не рассчитан.")
+            trace.decisionReason = "Лимит банковской выборки не позволяет подтвердить полноту исходных данных."
+            return AgentChatResponse(sessionId=ctx.session_id, clientId=ctx.client_id, trace=trace,
+                reply=f"На счетах {_fmt_money(total_balance)}. История или список черновиков достигли лимита выборки. Откройте «Документы», чтобы проверить состав выборки.",
+                tag="Прогноз · неполная история", tagStyle="warning")
 
         if executed_count == 0 and pending_ready_sum == 0:
             trace.gaps.append(
@@ -1432,7 +1469,7 @@ class AgentOrchestrator:
                     f"На счетах сейчас **{_fmt_money(total_balance)}**, но **история операций в банке пуста (0 документов)**.\n\n"
                     "• **Факт (API):** доступный остаток — " + _fmt_money(total_balance) + "\n"
                     "• **Пробел данных:** нет истории регулярных платежей, налогов и зарплаты, поэтому точно оценить расходы до конца месяца по данным API нельзя.\n\n"
-                    "Назовите планируемую сумму расходов до конца месяца — и я сразу посчитаю остаток."
+                    "Проверьте другой профиль или откройте «Документы», чтобы посмотреть доступную историю."
                 ),
                 steps=[f"GET /balance ({_fmt_money(total_balance)})", "GET /documents → 0 записей"],
                 footnote="Агент не выдаёт неподтверждённый прогноз за факт при отсутствии истории списаний.",
@@ -1442,10 +1479,9 @@ class AgentOrchestrator:
             )
 
         # Proportional projection for remaining days of current month + ready drafts
-        projected_regular = (executed_sum * decimal.Decimal(days_remaining) / decimal.Decimal(30)).quantize(
+        projected_regular = (executed_sum * decimal.Decimal(days_remaining) / decimal.Decimal(period_end.day)).quantize(
             decimal.Decimal("0.01")
         )
-        # Also compare against full monthly run-rate if today is 1st of month (e.g. Dec 1!)
         expected_outflow = pending_ready_sum + projected_regular
         projected_left = total_balance - expected_outflow
         enough = projected_left >= 0
@@ -1453,14 +1489,15 @@ class AgentOrchestrator:
         trace.facts.extend(
             [
                 f"Суммарный баланс по {len(balances)} счетам: {total_balance:.2f} BYN.",
-                f"Исполненные списания за прошлый расчётный цикл ({executed_count} док.): {executed_sum:.2f} BYN.",
+                f"Списания за {period_start:%d.%m.%Y}–{period_end:%d.%m.%Y} ({executed_count} док.): {executed_sum:.2f} BYN.",
                 f"Черновики в статусе «Готов к подписанию»: {pending_ready_sum:.2f} BYN.",
-                f"До конца месяца осталось {days_remaining} дн. (пропорциональная оценка регулярных платежей: {projected_regular:.2f} BYN).",
+                f"Дата расчёта: {today:%d.%m.%Y}. До конца месяца осталось {days_remaining} дн.",
             ]
         )
         trace.assumptions.extend(
             [
-                f"Регулярные платежи контрагентам сохранятся на уровне прошлой истории ({executed_sum:.2f} BYN / 30 дн.).",
+                f"Средние списания сохранятся на уровне прошлого месяца ({executed_sum:.2f} BYN / {period_end.day} дн.).",
+                "Черновики в статусе «Готов к подписанию» будут оплачены до конца месяца.",
                 "До конца месяца не возникнет внеплановых крупных закупок, штрафов, блокировок ФСЗН/ИМНС и неучтённых поступлений.",
             ]
         )
@@ -1474,7 +1511,7 @@ class AgentOrchestrator:
         )
 
         verdict = (
-            f"**Да, на известные списания до конца месяца средств хватит** (прогноз остатка: **{_fmt_money(projected_left)}**)."
+            f"**Да, по этому сценарию средств до конца месяца хватит** (прогноз остатка: **{_fmt_money(projected_left)}**)."
             if enough
             else f"**Внимание: вероятен кассовый разрыв** — до конца месяца не хватает **{_fmt_money(abs(projected_left))}**."
         )
@@ -1484,12 +1521,15 @@ class AgentOrchestrator:
             clientId=ctx.client_id,
             reply=(
                 f"{verdict}\n\n"
-                f"**Расчёт по данным API (на {days_remaining} дн. до конца месяца):**\n"
+                f"**Расчёт на {today:%d.%m.%Y} ({days_remaining} дн. до конца месяца):**\n"
                 f"• Доступный баланс ({len(balances)} сч.): **{_fmt_money(total_balance)}**\n"
-                f"• История списаний за месяц ({executed_count} док.): {_fmt_money(executed_sum)}\n"
+                f"• Списания за {period_start:%m.%Y} ({executed_count} док.): {_fmt_money(executed_sum)}\n"
                 f"• Прогноз регулярных списаний: **− {_fmt_money(projected_regular)}**\n"
                 f"• Документы на подпись: **− {_fmt_money(pending_ready_sum)}**\n"
-                f"• Итоговый прогноз: **{_fmt_money(projected_left)}**"
+                f"• Итоговый прогноз: **{_fmt_money(projected_left)}**\n\n"
+                "Допущения: темп расходов сохранится, черновики будут оплачены. "
+                "Будущий календарь налогов, аренды и зарплат отсутствует."
+
             ),
             steps=[f"GET /balance ×{len(balances)}", f"GET /documents ({executed_count} док.)", "Расчёт прогноза"],
             footnote=(
@@ -1589,6 +1629,7 @@ class AgentOrchestrator:
         if prev.decisionReason:
             blocks.append(f"**5. Логика вывода:**\n{prev.decisionReason}")
 
+        explain_trace.apiCalls = list(prev.apiCalls)
         explain_trace.facts = list(prev.facts)
         explain_trace.assumptions = list(prev.assumptions)
         explain_trace.gaps = list(prev.gaps)

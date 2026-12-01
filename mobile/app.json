@@ -1,0 +1,11 @@
+{
+  "expo": {
+    "name": "ChaCha Offline", "slug": "chacha-offline", "version": "1.0.0", "orientation": "portrait",
+    "ios": { "bundleIdentifier": "by.chacha.offline" },
+    "android": { "package": "by.chacha.offline" },
+    "plugins": [
+      ["expo-audio", { "microphonePermission": "Микрофон нужен для распознавания команд на телефоне.", "enableBackgroundPlayback": false }],
+      ["llama.rn", { "enableEntitlements": false, "forceCxx20": true, "enableOpenCLAndHexagon": false }]
+    ]
+  }
+}

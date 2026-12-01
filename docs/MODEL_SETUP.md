@@ -90,3 +90,39 @@ rm -rf "$scratch"
 3. Отправьте «Переведи 150 BYN на бизнес-карту 4242». До подтверждения на счёте `2650,00 BYN`. Откройте черновик, запросите тестовый SMS-код и подтвердите. Должно остаться `2500,00 BYN`.
 
 У симулятора синтетические данные. Текст и голос могут создать черновик, отдельная форма подтверждает операцию. Для интернета и BiTax требуется подключение, офлайн доступны документы и справочник симулятора.
+
+## Android и iPhone
+
+Мобильный клиент лежит в `mobile/`. Он использует `llama.rn` и `whisper.rn` с теми же файлами весов, выполняет команды локального симулятора и поддерживает тестовое SMS-подтверждение. Для демонстрации установите Release-сборку с вложенным JavaScript-пакетом. Для запуска ей не нужны Expo Go и Metro.
+
+### Android · готовый APK или сборка на Linux
+
+Успешная сборка **ChaCha Offline Mobile** публикует артефакт **ChaCha-Android-arm64** в GitHub Actions. Распакуйте ZIP и откройте APK через приложение «Файлы» или используйте `adb install -r app-release.apk`. Телефон должен поддерживать ARM64. [Сборки Android](https://github.com/werer402/ChaCha/actions?query=branch%3Aoffline-local)
+
+Для самостоятельной сборки установите Node.js 22, JDK 17 и [Android Studio](https://developer.android.com/studio). В SDK Manager установите Android SDK Platform 36, Build-Tools 36, Platform-Tools и Command-line Tools. Примите лицензии SDK через Android Studio или `sdkmanager --licenses`. Gradle может скачать подходящий NDK при первой сборке. Подставьте реальный путь SDK и выполните из корня репозитория:
+
+```bash
+export ANDROID_HOME="$HOME/Android/Sdk"
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+cd mobile
+npm ci
+npx expo prebuild --platform android --no-install
+cd android
+./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+Для установки через USB включите отладку по USB и подтвердите подключение на телефоне. Первый `npm ci` скачивает готовые нативные библиотеки llama.rn с GitHub Releases. Если сеть блокирует этот домен, повторите установку с доступом к GitHub Releases и npm. Опция `--ignore-scripts` годится для проверки TypeScript, нативные библиотеки она не устанавливает.
+
+### iPhone · сборка на Mac
+
+1. Установите Xcode, Node.js 22 и CocoaPods на Mac. Для физического iPhone понадобится Apple ID и настроенная подпись в Xcode.
+2. Выполните в `mobile/` команды `npm ci`, `npx expo prebuild --platform ios --no-install`, затем `cd ios && pod install`.
+3. Откройте `.xcworkspace` в Xcode. В **Signing & Capabilities** выберите свою команду, при конфликте идентификатора задайте уникальный Bundle Identifier. Включите Developer Mode на iPhone и выберите подключённое устройство в Xcode.
+4. Выберите **Product → Scheme → Edit Scheme → Run → Build Configuration → Release**. Нажмите Run, дождитесь установки и откройте ChaCha с домашнего экрана. CI собирает iOS для симулятора. Для установки на физический iPhone используйте подписанную сборку с Mac.
+
+### Подключение моделей на обоих телефонах
+
+Скопируйте `.gguf` и `.bin` в локальную папку телефона. На iPhone используйте «На iPhone» в приложении «Файлы». На Android подойдёт `Download`. Оставьте около 2 ГБ свободного места для исходных файлов и копий внутри приложения.
+
+Откройте **Модели** в ChaCha и импортируйте оба файла. Отключите интернет и вернитесь в чат. Отправьте «Покажи баланс» и проверьте подпись **Qwen на устройстве**. Нажмите «Микрофон», разрешите запись, произнесите команду и остановите запись. Проверьте текст Whisper и нажмите «Отправить». Для перевода используйте отдельное окно с тестовым SMS-кодом. Текущие банковские данные симулятора живут до перезапуска, веса сохраняются.

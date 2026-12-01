@@ -1,0 +1,118 @@
+name: ChaCha Desktop
+
+on:
+  push:
+    branches: [cross-platform]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc libgl1-mesa-dev xorg-dev xvfb
+      - name: Test and build
+        run: |
+          go test ./...
+          mkdir -p dist/linux-demo
+          go build -trimpath -ldflags "-s -w" -o dist/linux-demo/ChaCha .
+          dist/linux-demo/ChaCha -self-test
+          xvfb-run -a bash -c '
+            dist/linux-demo/ChaCha >dist/window.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            sleep 3
+            if ! kill -0 "$pid"; then cat dist/window.log; exit 1; fi
+          '
+          cp README.md MODEL_SETUP.md chacha.settings.example.json requirements-voice.txt voice_server.py dist/linux-demo/
+          tar -czf dist/ChaCha-Linux-x64.tar.gz -C dist/linux-demo .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/ChaCha-Linux-x64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: mingw-w64-x86_64-gcc
+      - name: Test and build
+        shell: msys2 {0}
+        run: |
+          set -e
+          export CGO_ENABLED=1
+          export CC=gcc
+          go test ./...
+          mkdir -p dist/windows-demo
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist/windows-demo/ChaCha.exe .
+          cp README.md MODEL_SETUP.md chacha.settings.example.json requirements-voice.txt voice_server.py dist/windows-demo/
+      - name: Test executable and package
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/windows-demo/ChaCha.exe -ArgumentList "-self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          Compress-Archive dist/windows-demo/* dist/ChaCha-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/ChaCha-Windows-x64.zip
+
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test and package
+        run: |
+          go test ./...
+          bash packaging/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/ChaCha-macOS.zip
+
+  release:
+    if: github.ref == 'refs/heads/cross-platform'
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish desktop packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="desktop-${GITHUB_SHA:0:7}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+              --title "ChaCha Desktop ($tag)" --notes "Windows x64, macOS Universal and Linux x64. Includes instructions for Ollama and Whisper."
+          fi
+          gh release upload "$tag" dist/ChaCha-Linux-x64.tar.gz dist/ChaCha-Windows-x64.zip dist/ChaCha-macOS.zip --clobber

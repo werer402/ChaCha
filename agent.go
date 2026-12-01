@@ -16,8 +16,16 @@ type ChatInput struct{ Org, Text, Clarify string }
 type Intent struct{ Op, Target, Account, Amount, Purpose string }
 
 var scopes = []string{"balance", "history", "latest", "repeat", "card", "payment", "forecast", "stats", "lookup", "web", "help", "unknown"}
-var numericAmount = regexp.MustCompile(`(^|[^0-9])([0-9]+([.,][0-9]{1,2})?)( ?(byn|руб(лей|ля)?|белорусских рублей))`)
-var firstNumber = regexp.MustCompile(`[0-9]+([.,][0-9]{1,2})?`)
+
+const numberPattern = `[+−-]?[0-9]+([ \x{00A0}\x{202F}]+[0-9]+)*([.,][0-9]+)?`
+
+var numericAmount = regexp.MustCompile(`(` + numberPattern + `)[[:space:]]*(byn|руб(лей|ля)?|белорусских рублей)`)
+var numberTokens = regexp.MustCompile(numberPattern)
+
+func refs(query string) []string {
+	return numberTokens.FindAllString(numericAmount.ReplaceAllString(strings.ToLower(query), " "), -1)
+}
+
 var documentID = regexp.MustCompile(`(?i)(ПП|ЗА)-[0-9a-f]{4,8}`)
 var negativeAmount = regexp.MustCompile(`(^|[[:space:]])-[[:space:]]*[0-9]`)
 
@@ -115,10 +123,20 @@ func fallback(query string, org *Organization) Intent {
 		}
 	}
 	if intent.Op == "card" {
+		candidates := refs(q)
 		for _, c := range org.Cards {
-			if includes(q, c.Last4, strings.ToLower(c.Name)) {
-				intent.Target = c.Last4
-				break
+			for _, number := range candidates {
+				if number == c.Last4 {
+					intent.Target = c.Last4
+				}
+			}
+		}
+		if intent.Target == "" && len(candidates) == 0 {
+			for _, c := range org.Cards {
+				if strings.Contains(q, strings.ReplaceAll(strings.ToLower(c.Name), "карта", "карт")) {
+					intent.Target = c.Last4
+					break
+				}
 			}
 		}
 	}
@@ -135,11 +153,11 @@ func fallback(query string, org *Organization) Intent {
 	}
 	if intent.Op == "payment" || intent.Op == "card" {
 		for _, part := range strings.Split(q, " — уточнение: ") {
-			if matched := numericAmount.FindStringSubmatch(part); len(matched) > 2 {
-				intent.Amount = matched[2]
+			if matched := numericAmount.FindStringSubmatch(part); len(matched) > 1 {
+				intent.Amount = matched[1]
 				continue
 			}
-			numbers := firstNumber.FindAllString(part, -1)
+			numbers := numberTokens.FindAllString(part, -1)
 			for _, number := range numbers {
 				bankID := false
 				for _, c := range org.Cards {
@@ -178,6 +196,9 @@ func chat(ctx context.Context, e *Engine, settings Settings, input ChatInput) (R
 	}
 	intent, err := fromOllama(ctx, settings, fullQuery)
 	mode := "Локальная модель · " + settings.OllamaModel
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
 	if err != nil {
 		if settings.StrictModel {
 			return Result{}, errors.New("Локальная модель не ответила. Проверьте Ollama, тег модели и тайм-аут.")
@@ -221,15 +242,43 @@ func namedParty(org *Organization, target string) *Counterparty {
 	return found
 }
 
-func namedCard(org *Organization, target string) *Card {
+func namedCard(org *Organization, target, request string, amount int64) *Card {
 	target = strings.TrimSpace(target)
+	known := map[string]bool{}
+	for _, c := range org.Cards {
+		known[c.Last4] = true
+	}
+	for _, a := range org.Accounts {
+		known[strings.TrimPrefix(a.Number, "•• ")] = true
+	}
+	specified := ""
+	spoken := strings.ToLower(request)
+	for _, reference := range refs(spoken) {
+		for _, c := range org.Cards {
+			if reference != c.Last4 {
+				continue
+			}
+			if specified != "" && specified != reference {
+				return nil
+			}
+			specified = reference
+		}
+		if len(reference) >= 4 && !known[reference] {
+			value, err := moneyText(reference)
+			if err != nil || value != amount {
+				return nil
+			}
+		}
+	}
 	for i := range org.Cards {
 		c := &org.Cards[i]
-		if c.Last4 == target || strings.HasSuffix(target, c.Last4) || strings.EqualFold(target, c.Name) {
+		named := strings.Contains(spoken, strings.ReplaceAll(strings.ToLower(c.Name), "карта", "карт"))
+		verified := (specified == c.Last4) || (specified == "" && named)
+		if verified && (target == c.Last4 || strings.EqualFold(target, c.Name)) {
 			return c
 		}
 	}
-	if target == "" && len(org.Cards) == 1 {
+	if target == "" && specified == "" && len(org.Cards) == 1 {
 		return &org.Cards[0]
 	}
 	return nil
@@ -242,7 +291,7 @@ func namedAccount(org *Organization, target string) *Account {
 	}
 	for i := range org.Accounts {
 		a := &org.Accounts[i]
-		if strings.EqualFold(target, a.Name) || a.Number == target || strings.HasSuffix(a.Number, target) {
+		if strings.EqualFold(target, a.Name) || a.Number == target || strings.TrimPrefix(a.Number, "•• ") == target {
 			return a
 		}
 	}
@@ -258,7 +307,7 @@ func runIntent(e *Engine, org *Organization, i Intent, query string, search bool
 		for _, a := range org.Accounts {
 			lines = append(lines, a.Name+" "+a.Number+" — "+money(a.Available))
 		}
-		result.Text = strings.Join(lines, "\n") + "\nИсточник: API балансов симулятора."
+		result.Text = strings.Join(lines, "\n") + "\nИсточник: баланс в банковском симуляторе."
 	case "history", "latest", "repeat":
 		p := namedParty(org, i.Target)
 		id := documentID.FindString(query)
@@ -279,7 +328,7 @@ func runIntent(e *Engine, org *Organization, i Intent, query string, search bool
 		if i.Op == "repeat" {
 			return e.apply(Action{Org: org.ID, Op: "prepare_payment", Target: d.TargetID, Account: d.AccountID, Purpose: d.Purpose, Amount: d.Amount})
 		}
-		result.Text = fmt.Sprintf("%s · %s · %s\n%s — %s. Статус: «%s».\nИсточник: API документов симулятора.", d.ID, d.Date, d.Recipient, money(d.Amount), d.Purpose, d.Status)
+		result.Text = fmt.Sprintf("%s · %s · %s\n%s — %s. Статус: «%s».\nИсточник: документы банковского симулятора.", d.ID, d.Date, d.Recipient, money(d.Amount), d.Purpose, d.Status)
 	case "card", "payment":
 		amount, err := moneyText(i.Amount)
 		parts := strings.Split(query, " — уточнение: ")
@@ -292,7 +341,7 @@ func runIntent(e *Engine, org *Organization, i Intent, query string, search bool
 		}
 		action := Action{Org: org.ID, Account: a.ID, Amount: amount}
 		if i.Op == "card" {
-			c := namedCard(org, i.Target)
+			c := namedCard(org, i.Target, query, amount)
 			if c == nil {
 				var names []string
 				for _, candidate := range org.Cards {
@@ -333,7 +382,7 @@ func runIntent(e *Engine, org *Organization, i Intent, query string, search bool
 				count++
 			}
 		}
-		result.Text = fmt.Sprintf("В доступной истории %d исполненных исходящих операций на %s. Периоды, получателей и статусы можно посмотреть в «Документах».\nИсточник: API документов симулятора.", count, money(total))
+		result.Text = fmt.Sprintf("В доступной истории %d исполненных исходящих операций на %s. Периоды, получателей и статусы можно посмотреть в «Документах».\nИсточник: документы банковского симулятора.", count, money(total))
 	case "lookup":
 		if p := namedParty(org, i.Target); p != nil {
 			result.Text = fmt.Sprintf("%s · %s · %s. Отчёт доступен по кнопке «Проверить» в справочнике.\nИсточник: справочник симулятора.", p.Name, p.UNP, p.Sector)

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -368,7 +370,10 @@ func (e *Engine) applyLocked(org *Organization, a Action) (Result, error) {
 		if findOrg(e.orgs, a.Target) == nil {
 			return Result{}, errors.New("Организация не найдена")
 		}
-		e.active = a.Target
+		if a.Target != e.active {
+			clear(e.approvals)
+			e.active = a.Target
+		}
 		return Result{Text: "Организация переключена."}, nil
 	case "prepare_card", "prepare_payment", "prepare_request":
 		return e.prepare(org, a)
@@ -399,6 +404,11 @@ func (e *Engine) applyLocked(org *Organization, a Action) (Result, error) {
 		return e.issueApproval(org, a)
 	case "confirm":
 		return e.confirm(org, a)
+	case "cancel_approval":
+		if item, ok := e.approvals[a.Challenge]; ok && item.Org == org.ID {
+			delete(e.approvals, a.Challenge)
+		}
+		return Result{}, nil
 	case "favorite", "priority":
 		doc := document(org, a.ID)
 		if doc == nil {
@@ -455,16 +465,20 @@ func listDocuments(org *Organization, status, query string, favorites bool) []Do
 	return out
 }
 
+var groupedAmount = regexp.MustCompile(`^([0-9]+|[0-9]{1,3}([ \x{00A0}\x{202F}][0-9]{3})+)([.,][0-9]{1,2})?$`)
+
 func moneyText(s string) (int64, error) {
-	s = strings.ReplaceAll(strings.TrimSpace(s), ",", ".")
+	s = strings.TrimSpace(s)
+	if !groupedAmount.MatchString(s) {
+		return 0, errors.New("укажите положительную сумму с точностью до двух знаков")
+	}
+	s = strings.ReplaceAll(strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s), ",", ".")
 	parts := strings.Split(s, ".")
-	if len(parts) > 2 || len(parts[0]) == 0 {
-		return 0, errors.New("Сумма должна быть числом с точностью до двух знаков")
-	}
-	digits := func(value string) bool { return strings.Trim(value, "0123456789") == "" }
-	if !digits(parts[0]) || (len(parts) == 2 && (len(parts[1]) < 1 || len(parts[1]) > 2 || !digits(parts[1]))) {
-		return 0, errors.New("Укажите положительную сумму")
-	}
 	rubles, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || rubles > 10000000 {
 		return 0, errors.New("Сумма выходит за диапазон симулятора")

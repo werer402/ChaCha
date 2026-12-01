@@ -74,7 +74,7 @@ func TestOllamaClientDoesNotSendBankState(t *testing.T) {
 		if len(messages) != 2 || messages[1].(map[string]any)["content"] != "Покажи баланс" {
 			t.Errorf("unexpected model input: %v", messages)
 		}
-		jsonReply(w, 200, map[string]any{"message": map[string]string{"content": `{"Op":"balance","Target":"","Account":"","Amount":"","Purpose":""}`}})
+		json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": `{"Op":"balance","Target":"","Account":"","Amount":"","Purpose":""}`}})
 	}))
 	defer server.Close()
 	e := newEngine()
@@ -98,5 +98,37 @@ func TestWithoutConfirmationMoneyDoesNotMove(t *testing.T) {
 	result, err := runIntent(e, org, fallback("да", org), "да", false)
 	if err != nil || result.Draft != nil || len(e.snapshot().Log) != 0 {
 		t.Fatal("chat confirmed an operation")
+	}
+}
+
+func TestDesktopMoneyAndCardReferences(t *testing.T) {
+	e := newEngine()
+	org := findOrg(e.snapshot().Organizations, "vector")
+	input := "Переведи 1 500,50 BYN на бизнес-карту 4242"
+	reply, err := runIntent(e, org, fallback(input, org), input, false)
+	if err != nil || reply.Draft == nil || reply.Draft.Amount != 150050 {
+		t.Fatalf("grouped amount was not preserved: %+v %v", reply, err)
+	}
+	for _, query := range []string{
+		"Переведи 150 BYN на карту 12344242",
+		"Переведи 150 BYN на карту 4242 или 7210",
+		"Переведи 1 50 BYN на карту 4242",
+	} {
+		result, err := runIntent(e, org, fallback(query, org), query, false)
+		if err != nil || result.Draft != nil {
+			t.Fatalf("created a draft for %q: %+v %v", query, result, err)
+		}
+	}
+}
+
+func TestClosingConfirmationInvalidatesChallenge(t *testing.T) {
+	e := newEngine()
+	r := mustApply(t, e, Action{Org: "vector", Op: "prepare_card", Target: "c1", Account: "a1", Amount: 15000})
+	action := Action{Org: "vector", Op: "challenge", ID: r.Draft.ID, Version: r.Draft.Version, Method: "SMS"}
+	approval := mustApply(t, e, action)
+	mustApply(t, e, Action{Org: "vector", Op: "cancel_approval", Challenge: approval.Challenge})
+	action.Op, action.Challenge, action.Code = "confirm", approval.Challenge, approval.DemoCode
+	if _, err := e.apply(action); err == nil {
+		t.Fatal("canceled code debited the account")
 	}
 }

@@ -32,7 +32,7 @@ codesign --force --sign - "$app"
 codesign --verify --strict --verbose=2 "$app"
 "$app/Contents/MacOS/ChaCha" --self-test
 if [[ "${1:-}" == "--universal" ]]; then
-    lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/ChaCha"
+    lipo "$app/Contents/MacOS/ChaCha" -verify_arch arm64 x86_64
 fi
 
 extras="dist/demo"

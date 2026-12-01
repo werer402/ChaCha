@@ -307,26 +307,26 @@ func (d *Desktop) editSettings() {
 		fields = append(fields, widget.NewFormItem(label, entry))
 		return entry
 	}
-	modelURL := add("Адрес Ollama", d.settings.OllamaURL)
-	tag := add("Тег модели", d.settings.OllamaModel)
-	modelTimeout := add("Тайм-аут модели, с", strconv.Itoa(d.settings.OllamaTimeout))
-	voiceURL := add("Адрес Whisper", d.settings.VoiceURL)
+	llamaBinary := add("Файл llama-cli", d.settings.LlamaBinary)
+	llamaModel := add("Веса Qwen (.gguf)", d.settings.LlamaModel)
+	modelTimeout := add("Тайм-аут Qwen, с", strconv.Itoa(d.settings.LlamaTimeout))
+	whisperBinary := add("Файл whisper-cli", d.settings.WhisperBinary)
+	whisperModel := add("Веса Whisper (.bin)", d.settings.WhisperModel)
 	voiceTimeout := add("Тайм-аут Whisper, с", strconv.Itoa(d.settings.VoiceTimeout))
-	taxURL := add("Ссылка BiTax", d.settings.TaxPortalURL)
-	strict := widget.NewCheck("Показывать ошибки Ollama", nil)
+	strict := widget.NewCheck("Требовать ответ Qwen (без деморежима)", nil)
 	strict.SetChecked(d.settings.StrictModel)
-	search := widget.NewCheck("Включить поиск по Википедии", nil)
-	search.SetChecked(d.settings.PublicSearch)
-	fields = append(fields, widget.NewFormItem("", strict), widget.NewFormItem("", search))
-	d.form("Модели и сервисы", "Сохранить", fields, func() error {
+	fields = append(fields, widget.NewFormItem("", strict))
+	d.form("Офлайн-модели", "Сохранить", fields, func() error {
 		modelSeconds, errModel := strconv.Atoi(strings.TrimSpace(modelTimeout.Text))
 		voiceSeconds, errVoice := strconv.Atoi(strings.TrimSpace(voiceTimeout.Text))
 		if errModel != nil || errVoice != nil {
 			return fmt.Errorf("тайм-ауты указываются целыми числами")
 		}
-		value := Settings{OllamaURL: strings.TrimSpace(modelURL.Text), OllamaModel: strings.TrimSpace(tag.Text),
-			OllamaTimeout: modelSeconds, VoiceURL: strings.TrimSpace(voiceURL.Text), VoiceTimeout: voiceSeconds,
-			StrictModel: strict.Checked, PublicSearch: search.Checked, TaxPortalURL: strings.TrimSpace(taxURL.Text)}
+		value := Settings{
+			LlamaBinary: strings.TrimSpace(llamaBinary.Text), LlamaModel: strings.TrimSpace(llamaModel.Text),
+			WhisperBinary: strings.TrimSpace(whisperBinary.Text), WhisperModel: strings.TrimSpace(whisperModel.Text),
+			LlamaTimeout: modelSeconds, VoiceTimeout: voiceSeconds, StrictModel: strict.Checked,
+		}
 		if err := writeSettings(d.config, value); err != nil {
 			return err
 		}

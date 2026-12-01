@@ -16,7 +16,10 @@ codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 "$bundle/Contents/MacOS/ChaCha" -self-test
 
-mkdir -p dist/mac-demo
-ditto "$bundle" dist/mac-demo/ChaCha.app
-cp README.md MODEL_SETUP.md chacha.settings.example.json requirements-voice.txt voice_server.py dist/mac-demo/
-ditto -c -k --sequesterRsrc --keepParent dist/mac-demo dist/ChaCha-macOS.zip
+root=$(cd .. && pwd)
+mkdir -p "$root/dist" dist/mac-demo/app dist/mac-demo/runtime dist/mac-demo/docs
+ditto "$bundle" dist/mac-demo/app/ChaCha.app
+cp "$root/Start-macOS.command" dist/mac-demo/
+cp "$root/docs/MODEL_SETUP.md" dist/mac-demo/docs/
+cp chacha.settings.example.json dist/mac-demo/docs/
+ditto -c -k --sequesterRsrc dist/mac-demo "$root/dist/ChaCha-macOS.zip"

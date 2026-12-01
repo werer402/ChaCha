@@ -1,0 +1,9 @@
+{
+  "llama_binary": "",
+  "llama_model": "",
+  "llama_timeout_seconds": 90,
+  "whisper_binary": "",
+  "whisper_model": "",
+  "whisper_timeout_seconds": 120,
+  "strict_model": false
+}

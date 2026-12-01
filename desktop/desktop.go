@@ -29,7 +29,6 @@ type Desktop struct {
 	mic             *widget.Button
 	messages        *fyne.Container
 	scroll          *container.Scroll
-	searchQuery     string
 	history         string
 	epoch           int
 	ctx             context.Context
@@ -119,7 +118,7 @@ func (d *Desktop) selectOrganization(name string) {
 			d.ctx, d.cancel = context.WithCancel(context.Background())
 			d.epoch++
 			d.current = *result.Snapshot
-			d.history, d.searchQuery = "", ""
+			d.history = ""
 			d.messages.Objects = nil
 			d.message("ChaCha", "Вы работаете от имени "+name+".")
 			d.prompt.SetText("")
@@ -205,13 +204,6 @@ func (d *Desktop) sendChat() {
 			if reply.Draft != nil {
 				doc := *reply.Draft
 				buttons = append(buttons, widget.NewButton("Открыть черновик", func() { d.openDraft(org.ID, doc) }))
-			}
-			if reply.PublicQuery != "" {
-				query := reply.PublicQuery
-				buttons = append(buttons, widget.NewButton("Открыть публичный поиск", func() {
-					d.searchQuery = query
-					d.navigate("Поиск")
-				}))
 			}
 			d.message("ChaCha", reply.Text, buttons...)
 			// A form may have changed the bank while the model was answering.

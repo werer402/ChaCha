@@ -1,11 +1,6 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -61,41 +56,18 @@ func TestEditInvalidatesElectronicSignature(t *testing.T) {
 	}
 }
 
-func TestOllamaClientDoesNotSendBankState(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/chat" {
-			t.Errorf("path %s", r.URL.Path)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		messages := body["messages"].([]any)
-		if len(messages) != 2 || messages[1].(map[string]any)["content"] != "Покажи баланс" {
-			t.Errorf("unexpected model input: %v", messages)
-		}
-		json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": `{"Op":"balance","Target":"","Account":"","Amount":"","Purpose":""}`}})
-	}))
-	defer server.Close()
-	e := newEngine()
-	got, err := chat(context.Background(), e, Settings{OllamaURL: server.URL, OllamaModel: "qwen3:8b", OllamaTimeout: 2, StrictModel: true}, ChatInput{Org: "vector", Text: "Покажи баланс"})
-	if err != nil || !strings.Contains(got.Text, "2650,00 BYN") || !strings.Contains(got.Mode, "qwen3:8b") {
-		t.Fatalf("unexpected reply: %+v %v", got, err)
-	}
-}
-
 func TestWithoutConfirmationMoneyDoesNotMove(t *testing.T) {
 	e := newEngine()
 	org := findOrg(e.snapshot().Organizations, "vector")
 	intent := fallback("Переведи 150 BYN на бизнес-карту 4242", org)
-	prepared, err := runIntent(e, org, intent, "Переведи 150 BYN на бизнес-карту 4242", false)
+	prepared, err := runIntent(e, org, intent, "Переведи 150 BYN на бизнес-карту 4242")
 	if err != nil || prepared.Draft == nil || prepared.Draft.Amount != 15000 {
 		t.Fatalf("unexpected result: %+v %v", prepared, err)
 	}
 	if prepared.Snapshot.Organizations[0].Accounts[0].Available != 265000 {
 		t.Fatal("preparation debited account")
 	}
-	result, err := runIntent(e, org, fallback("да", org), "да", false)
+	result, err := runIntent(e, org, fallback("да", org), "да")
 	if err != nil || result.Draft != nil || len(e.snapshot().Log) != 0 {
 		t.Fatal("chat confirmed an operation")
 	}
@@ -105,7 +77,7 @@ func TestDesktopMoneyAndCardReferences(t *testing.T) {
 	e := newEngine()
 	org := findOrg(e.snapshot().Organizations, "vector")
 	input := "Переведи 1 500,50 BYN на бизнес-карту 4242"
-	reply, err := runIntent(e, org, fallback(input, org), input, false)
+	reply, err := runIntent(e, org, fallback(input, org), input)
 	if err != nil || reply.Draft == nil || reply.Draft.Amount != 150050 {
 		t.Fatalf("grouped amount was not preserved: %+v %v", reply, err)
 	}
@@ -114,7 +86,7 @@ func TestDesktopMoneyAndCardReferences(t *testing.T) {
 		"Переведи 150 BYN на карту 4242 или 7210",
 		"Переведи 1 50 BYN на карту 4242",
 	} {
-		result, err := runIntent(e, org, fallback(query, org), query, false)
+		result, err := runIntent(e, org, fallback(query, org), query)
 		if err != nil || result.Draft != nil {
 			t.Fatalf("created a draft for %q: %+v %v", query, result, err)
 		}

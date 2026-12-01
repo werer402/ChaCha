@@ -16,9 +16,9 @@ import (
 
 func settingsPath() string {
 	if dir, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(dir, "ChaCha", "chacha.settings.json")
+		return filepath.Join(dir, "ChaCha", "chacha.offline.json")
 	}
-	return "chacha.settings.json"
+	return "chacha.offline.json"
 }
 
 func writeSettings(path string, value Settings) error {
@@ -47,6 +47,7 @@ func writeSettings(path string, value Settings) error {
 func main() {
 	path := flag.String("config", settingsPath(), "путь к настройкам")
 	verify := flag.Bool("self-test", false, "проверить запуск двоичного файла и банковское ядро")
+	bundle := flag.String("bundle", "", "папка с запускателями и весами")
 	flag.Parse()
 	engine := newEngine()
 	if *verify {
@@ -62,6 +63,9 @@ func main() {
 	preferences, err := loadSettings(*path)
 	if err != nil {
 		preferences = defaultSettings()
+	}
+	if *bundle != "" {
+		preferences = bundleSettings(preferences, *bundle)
 	}
 	desktop := app.NewWithID("com.chacha.hackathon.desktop")
 	desktop.Settings().SetTheme(theme.DefaultTheme())

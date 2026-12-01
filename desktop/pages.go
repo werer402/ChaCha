@@ -2,14 +2,12 @@ package main
 
 import (
 	"fmt"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -256,58 +254,14 @@ func (d *Desktop) products() fyne.CanvasObject {
 }
 
 func (d *Desktop) tax() fyne.CanvasObject {
-	items := container.NewVBox(wrapped("BiTax и налоговая справка. Адрес налогового сервиса задаётся в настройках."))
-	if d.settings.TaxPortalURL != "" {
-		if target, err := url.Parse(d.settings.TaxPortalURL); err == nil {
-			items.Add(widget.NewHyperlink("Открыть BiTax", target))
-		}
-	}
-	items.Add(widget.NewButton("Публичный поиск", func() { d.navigate("Поиск") }))
-	return panel("Налоги", "", items)
+	return panel("Налоги", "BiTax требует подключения к интернету", wrapped("В офлайн-версии можно открыть заявления и платёжные документы симулятора."),
+		widget.NewButton("Документы", func() { d.navigate("Документы") }))
 }
 
 func (d *Desktop) searchPage() fyne.CanvasObject {
-	if !d.settings.PublicSearch {
-		return panel("Публичный поиск", "Поиск по русской Википедии", wrapped("Поиск можно включить в настройках."),
-			widget.NewButton("Настройки", d.editSettings))
-	}
-	query := widget.NewEntry()
-	query.SetText(d.searchQuery)
-	query.SetPlaceHolder("Общедоступная информация")
-	result := container.NewVBox()
-	var run *widget.Button
-	run = widget.NewButtonWithIcon("Искать", theme.SearchIcon(), func() {
-		input := query.Text
-		d.searchQuery = input
-		run.Disable()
-		result.Objects = []fyne.CanvasObject{wrapped("Ищу…")}
-		result.Refresh()
-		ctx := d.ctx
-		go func() {
-			hits, err := publicSearch(ctx, input)
-			fyne.Do(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				run.Enable()
-				result.Objects = nil
-				if err != nil {
-					result.Add(wrapped(err.Error()))
-				} else if len(hits) == 0 {
-					result.Add(wrapped("Результатов нет."))
-				}
-				for _, item := range hits {
-					target, err := url.Parse(item[1])
-					if err == nil {
-						result.Add(widget.NewHyperlink(item[0], target))
-					}
-				}
-				result.Refresh()
-			})
-		}()
-	})
-	return panel("Публичный поиск", "Русская Википедия", wrapped("Вводите только общедоступные сведения. Строка из этой формы будет отправлена внешнему источнику."),
-		container.NewBorder(nil, nil, nil, run, query), result)
+	return panel("Поиск", "Локальные данные", wrapped("Поиск платежей и проверка контрагентов доступны по данным симулятора."),
+		widget.NewButton("Документы", func() { d.navigate("Документы") }),
+		widget.NewButton("Контрагенты", func() { d.navigate("Контрагенты") }))
 }
 
 func (d *Desktop) help() fyne.CanvasObject {

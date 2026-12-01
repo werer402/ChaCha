@@ -67,7 +67,6 @@ type Result struct {
 	Challenge          string    `json:",omitempty"`
 	DemoCode           string    `json:",omitempty"`
 	Mode               string    `json:",omitempty"`
-	PublicQuery        string    `json:",omitempty"`
 }
 type approval struct {
 	ID, Org, Doc, Method, Code string

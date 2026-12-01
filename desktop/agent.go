@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -28,52 +25,6 @@ func refs(query string) []string {
 
 var documentID = regexp.MustCompile(`(?i)(ПП|ЗА)-[0-9a-f]{4,8}`)
 var negativeAmount = regexp.MustCompile(`(^|[[:space:]])-[[:space:]]*[0-9]`)
-
-func fromOllama(ctx context.Context, settings Settings, prompt string) (Intent, error) {
-	const system = "Ты извлекаешь намерение для локального бизнес-банка. Верни только JSON по схеме. Допустимые op: balance для остатков, history для поиска платежей, latest для статуса, repeat для повторения предыдущего платежа, card для пополнения бизнес-карты, payment для оплаты поставщику, forecast для прогноза денег, stats для статистики, lookup для поиска контрагента, web для публичного поиска, help для навигации, unknown. Никогда не подтверждай действия: голосовое да и коды относятся к unknown. amount — десятичная строка в BYN, target — точное название или последние 4 цифры карты из запроса, account — название счёта из запроса, purpose — назначение из запроса. Для web в target укажи публичный поисковый запрос. При отсутствии значения используй пустую строку. Не выдумывай параметры."
-	payload := map[string]any{
-		"model": settings.OllamaModel, "stream": false, "think": false,
-		"messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": prompt}},
-		"format": map[string]any{
-			"type": "object", "additionalProperties": false,
-			"required": []string{"Op", "Target", "Account", "Amount", "Purpose"},
-			"properties": map[string]any{
-				"Op":     map[string]any{"type": "string", "enum": scopes},
-				"Target": map[string]string{"type": "string"}, "Account": map[string]string{"type": "string"},
-				"Amount": map[string]string{"type": "string"}, "Purpose": map[string]string{"type": "string"},
-			},
-		},
-		"options": map[string]any{"temperature": 0, "num_predict": 250, "num_ctx": 4096},
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return Intent{}, err
-	}
-	request, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(settings.OllamaURL, "/")+"/api/chat", bytes.NewReader(data))
-	if err != nil {
-		return Intent{}, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := localClient(settings.OllamaTimeout).Do(request)
-	if err != nil {
-		return Intent{}, err
-	}
-	defer response.Body.Close()
-	var result struct{ Message struct{ Content string } }
-	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil {
-		return Intent{}, errors.New("Ollama вернул ошибку")
-	}
-	var intent Intent
-	if err := json.Unmarshal([]byte(result.Message.Content), &intent); err != nil {
-		return Intent{}, err
-	}
-	for _, op := range scopes {
-		if op == intent.Op {
-			return intent, nil
-		}
-	}
-	return Intent{}, errors.New("Ollama вернул неизвестное намерение")
-}
 
 func includes(text string, options ...string) bool {
 	for _, option := range options {
@@ -194,19 +145,19 @@ func chat(ctx context.Context, e *Engine, settings Settings, input ChatInput) (R
 	if input.Clarify != "" && len([]rune(input.Clarify)) <= 800 {
 		fullQuery = input.Clarify + " — уточнение: " + query
 	}
-	intent, err := fromOllama(ctx, settings, fullQuery)
-	mode := "Локальная модель · " + settings.OllamaModel
+	intent, err := classifyLocal(ctx, settings, fullQuery)
+	mode := "Локальная модель · " + filepath.Base(settings.LlamaModel)
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
 	if err != nil {
 		if settings.StrictModel {
-			return Result{}, errors.New("Локальная модель не ответила. Проверьте Ollama, тег модели и тайм-аут.")
+			return Result{}, fmt.Errorf("Qwen: %w", err)
 		}
 		intent = fallback(fullQuery, org)
 		mode = "Демо-режим · встроенные сценарии"
 	}
-	result, err := runIntent(e, org, intent, fullQuery, settings.PublicSearch)
+	result, err := runIntent(e, org, intent, fullQuery)
 	result.Mode = mode
 	if result.Snapshot == nil {
 		latest := e.snapshot()
@@ -298,7 +249,7 @@ func namedAccount(org *Organization, target string) *Account {
 	return nil
 }
 
-func runIntent(e *Engine, org *Organization, i Intent, query string, search bool) (Result, error) {
+func runIntent(e *Engine, org *Organization, i Intent, query string) (Result, error) {
 	result := Result{}
 	docs := listDocuments(org, "", "", false)
 	switch i.Op {
@@ -394,12 +345,7 @@ func runIntent(e *Engine, org *Organization, i Intent, query string, search bool
 			result.Text = "В справочнике: " + strings.Join(names, ", ") + ". Укажите, кого найти."
 		}
 	case "web":
-		if !search {
-			result.Text = "Публичный поиск выключен. Параметр public_search описан в MODEL_SETUP.md."
-			break
-		}
-		result.Text = "Проверьте формулировку и отправьте публичный запрос в разделе «Поиск». Используется поиск по русской Википедии."
-		result.PublicQuery = i.Target
+		result.Text = "Интернет-поиск недоступен в офлайн-версии. Платежи можно найти в разделе «Документы», контрагентов — в местном справочнике."
 	case "help":
 		result.Text = "Могу показать баланс, последний платёж и прогноз до конца месяца, подготовить платёж или перевод на карту. Для печати и подписания откройте «Документы», для продуктов и зарплатного проекта — «Сервисы»."
 	default:

@@ -1,0 +1,35 @@
+name: Native macOS demo
+
+on:
+  push:
+    branches: [main, swift-native]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test banking core
+        run: swift test
+      - name: Build universal macOS app and test launch
+        run: bash Packaging/build-macos.sh --universal
+      - name: Upload macOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChaCha-macOS
+          path: dist/ChaCha-macOS.zip
+      - name: Publish macOS demo
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="macos-${GITHUB_SHA:0:7}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "ChaCha macOS ($tag)" --notes "Native SwiftUI app for macOS 14+, with model setup and optional local speech recognition."
+          fi
+          gh release upload "$tag" dist/ChaCha-macOS.zip MODEL_SETUP.md --clobber

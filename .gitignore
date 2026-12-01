@@ -1,5 +1,7 @@
-/dist/
-/chacha.settings.json
-/.voice-env/
+.build/
+.swiftpm/
+dist/
+.voice-env/
+voice-models/
 __pycache__/
-/voice-models/
+.DS_Store

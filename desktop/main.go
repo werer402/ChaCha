@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -48,6 +49,8 @@ func main() {
 	path := flag.String("config", settingsPath(), "путь к настройкам")
 	verify := flag.Bool("self-test", false, "проверить запуск двоичного файла и банковское ядро")
 	bundle := flag.String("bundle", "", "папка с запускателями и весами")
+	backend := flag.String("backend", "", "адрес сервера сценариев ChaCha")
+	clientID := flag.Int("client-id", 2000000020, "идентификатор демо-клиента на сервере")
 	flag.Parse()
 	engine := newEngine()
 	if *verify {
@@ -72,6 +75,19 @@ func main() {
 	window := desktop.NewWindow("ChaCha · Бизнес-банк")
 	window.Resize(fyne.NewSize(1180, 765))
 	window.CenterOnScreen()
+	if *backend != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		server, serverErr := newServerAgent(ctx, window, *backend, *clientID)
+		if serverErr != nil {
+			cancel()
+			fmt.Fprintln(os.Stderr, serverErr)
+			os.Exit(1)
+		}
+		window.SetOnClosed(cancel)
+		window.SetContent(server.content())
+		window.ShowAndRun()
+		return
+	}
 	screen := newDesktop(engine, window, *path, preferences)
 	window.SetContent(screen.content())
 	window.SetOnClosed(screen.close)

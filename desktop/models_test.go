@@ -72,3 +72,14 @@ func TestLocalModelFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestTaxQuestionNeverRunsForecast(t *testing.T) {
+	settings := defaultSettings()
+	settings.StrictModel = true
+	result, err := chat(context.Background(), newEngine(), settings, ChatInput{
+		Org: "vector", Text: "Посчитай какие налоги мне нужно заплатить",
+	})
+	if err != nil || !strings.Contains(result.Text, "налоговый режим") || strings.Contains(result.Text, "аренда") {
+		t.Fatalf("unexpected answer to tax question: %+v %v", result, err)
+	}
+}

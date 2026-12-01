@@ -17,6 +17,7 @@ var scopes = []string{"balance", "history", "latest", "repeat", "card", "payment
 const numberPattern = `[+−-]?[0-9]+([ \x{00A0}\x{202F}]+[0-9]+)*([.,][0-9]+)?`
 
 var numericAmount = regexp.MustCompile(`(` + numberPattern + `)[[:space:]]*(byn|руб(лей|ля)?|белорусских рублей)`)
+var taxQuestion = regexp.MustCompile("(?i)(какие|сколько|посчитай|рассчитай|расч[её]т|ставк|срок|нужно).{0,85}налог|налог.{0,55}(заплат|уплат|посчита|рассчита|сколько)")
 var numberTokens = regexp.MustCompile(numberPattern)
 
 func refs(query string) []string {
@@ -140,6 +141,9 @@ func chat(ctx context.Context, e *Engine, settings Settings, input ChatInput) (R
 	org := findOrg(snapshot.Organizations, input.Org)
 	if input.Org != snapshot.Active || org == nil {
 		return Result{}, errors.New("Активная организация изменилась")
+	}
+	if taxQuestion.MatchString(query) {
+		return Result{Text: "Для расчёта налогов нужны налоговый режим, отчётный период, данные об облагаемых доходах и расходах, а также уплаченные авансы. В симуляторе этих данных нет.", Mode: "Налоги · нужны исходные данные"}, nil
 	}
 	fullQuery := query
 	if input.Clarify != "" && len([]rune(input.Clarify)) <= 800 {

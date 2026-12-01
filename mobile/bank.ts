@@ -34,6 +34,9 @@ export function demoIntent(query: string): Operation {
 }
 
 export function evaluate(bank: Bank, op: Operation, query: string): Reply {
+  if (/(какие|сколько|посчитай|рассчитай|расч[её]т|ставк|срок|нужно).{0,85}налог|налог.{0,55}(заплат|уплат|посчита|рассчита|сколько)/iu.test(query)) {
+    return { text: 'Для расчёта налогов нужны налоговый режим, отчётный период, данные об облагаемых доходах и расходах, а также уплаченные авансы. В симуляторе этих данных нет.' };
+  }
   const party = parties.find((item) => query.toLowerCase().includes(item.toLowerCase()));
   switch (op) {
     case 'balance': return { text: `Основной счёт •• 8042 — ${money(bank.available)}. Источник — симулятор банка.` };

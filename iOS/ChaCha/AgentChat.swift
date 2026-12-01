@@ -38,6 +38,7 @@ struct ChatPaymentDraft: Codable {
     var status: ChatDraftStatus = .waiting
     var maskedPhone: String = "+375 (33) ***-41-52"
     var localDemoOtp: String? = nil
+    var usesServer: Bool? = nil
     var errorMessage: String? = nil
 }
 
@@ -50,6 +51,7 @@ struct ChatMessage: Identifiable, Codable {
     var date = Date()
     var steps: [String] = []
     var draft: ChatPaymentDraft? = nil
+    var templates: [RemoteTemplateDraft]? = nil
     var footnote: String? = nil
     var showOpenHome = false
 }
@@ -200,6 +202,16 @@ struct SmsBannerNotification: Identifiable, Equatable {
 
 // MARK: - Agent Chat Store (Backend + Full Local Guarded Fallback)
 
+enum AgentRunSheet: Identifiable {
+    case payment(UUID), documents(UUID)
+
+    var id: UUID {
+        switch self {
+        case .payment(let id), .documents(let id): id
+        }
+    }
+}
+
 @Observable final class AgentChatStore {
     private let defaults: UserDefaults
     private let storageKey = "ChaCha.iOS.agentChats.v2"
@@ -207,6 +219,8 @@ struct SmsBannerNotification: Identifiable, Equatable {
     var threads: [ChatThread] = []
     var activeThreadID: UUID? = nil
     var isSending = false
+    var liveSteps: [String] = []
+    var presentedRun: AgentRunSheet?
     var activeSmsBanner: SmsBannerNotification? = nil
     private var lastLocalExplanation: [Int: String] = [:]
     private var pendingSlotMode: [UUID: String] = [:]
@@ -266,7 +280,8 @@ struct SmsBannerNotification: Identifiable, Equatable {
         persist()
 
         isSending = true
-        defer { isSending = false }
+        liveSteps = []
+        defer { isSending = false; liveSteps = [] }
 
         // Try live FastAPI backend first
         do {
@@ -275,7 +290,10 @@ struct SmsBannerNotification: Identifiable, Equatable {
                 clientId: cid,
                 message: text,
                 preferredAccount: bank.activeAccount?.id
-            )
+            ) { [weak self] label in
+                guard let self, self.activeThreadID == sessionUUID else { return }
+                self.liveSteps.append(label)
+            }
             bank.isBackendConnected = true
             let draftModel: ChatPaymentDraft? = remote.draft.map { d in
                 let entry = Entry(
@@ -295,20 +313,34 @@ struct SmsBannerNotification: Identifiable, Equatable {
                     backendDocumentId: d.documentId,
                     counterpartyUnp: d.counterpartyUnp,
                     counterpartyBic: d.counterpartyBic,
-                    status: .waiting
+                    status: d.status == "sms_sent" ? .smsSent : .waiting,
+                    usesServer: true
                 )
             }
             let style = ChatTagStyle(rawValue: remote.tagStyle) ?? .neutral
             if let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
-                threads[curIdx].messages.append(
-                    ChatMessage(
-                        role: .agent,
-                        text: cleanMarkdown(remote.reply),
-                        steps: remote.steps,
-                        draft: draftModel,
-                        footnote: remote.footnote
-                    )
+                let message = ChatMessage(
+                    role: .agent,
+                    text: cleanMarkdown(remote.reply),
+                    steps: remote.steps,
+                    draft: draftModel,
+                    templates: remote.templateDrafts,
+                    footnote: remote.footnote
                 )
+                if let draftModel, let previous = threads[curIdx].messages.firstIndex(where: { $0.draft?.backendDocumentId == draftModel.backendDocumentId }) {
+                    if draftModel.status == .waiting {
+                        threads[curIdx].messages[previous].draft = draftModel
+                    }
+                    if activeThreadID == sessionUUID {
+                        presentedRun = .payment(threads[curIdx].messages[previous].id)
+                    }
+                } else {
+                    threads[curIdx].messages.append(message)
+                    if activeThreadID == sessionUUID {
+                        if draftModel != nil { presentedRun = .payment(message.id) }
+                        if !(message.templates ?? []).isEmpty { presentedRun = .documents(message.id) }
+                    }
+                }
                 threads[curIdx].tag = remote.tag
                 threads[curIdx].tagStyle = style
                 threads[curIdx].updatedAt = .now
@@ -322,8 +354,17 @@ struct SmsBannerNotification: Identifiable, Equatable {
             bank.isBackendConnected = false
         }
 
+        let lower = text.lowercased()
+        if lower.range(of: "(перевед|перевес|оплат|заплат|подготовь.*плат|сделай.*плат|повтори.*плат|заполн|подстав.*шаблон)", options: .regularExpression) != nil,
+           !lower.contains("налог"),
+           let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            threads[curIdx].messages.append(ChatMessage(role: .agent, text: "Сервер сценариев недоступен. Проверьте адрес сервера и состояние платежа или документов перед повтором."))
+            persist()
+            return
+        }
+
         // Priority 2: Direct iPhone -> xerosharc.site/v1 (claude-sonnet-4-6) ReAct Agent when API key is configured!
-        if bank.api.hasDirectLlmKey,
+        if !lower.contains("налог"), bank.api.hasDirectLlmKey,
            let directTuple = await directClaudeReactTurn(text: text, sessionId: sessionUUID, bank: bank),
            let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
             let (replyMsg, tag, style) = directTuple
@@ -354,7 +395,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
               var draft = threads[tIdx].messages[mIdx].draft else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
+        let cid = threads[tIdx].clientId
 
         if bank.faults.global500 || bank.faults.sign500 {
             draft.errorMessage = "Шлюз SMS / АБС временно вернул ошибку 500 (включена симуляция сбоя)."
@@ -364,21 +405,24 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return
         }
 
-        if let remoteSms = try? await bank.api.requestSms(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId) {
-            draft.status = .smsSent
-            draft.maskedPhone = remoteSms.maskedPhone
-            draft.localDemoOtp = remoteSms.demoSmsCode
-            draft.errorMessage = nil
+        if draft.usesServer == true {
+            do {
+                let remoteSms = try await bank.api.requestSms(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
+                draft.status = .smsSent
+                draft.maskedPhone = remoteSms.maskedPhone
+                draft.localDemoOtp = remoteSms.demoSmsCode
+                draft.errorMessage = nil
+                if let demoCode = remoteSms.demoSmsCode {
+                    activeSmsBanner = SmsBannerNotification(
+                        messageId: messageID, documentId: draft.backendDocumentId,
+                        counterparty: draft.entry.party, amountText: money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"),
+                        maskedPhone: remoteSms.maskedPhone, code: demoCode
+                    )
+                }
+            } catch {
+                draft.errorMessage = error.localizedDescription
+            }
             threads[tIdx].messages[mIdx].draft = draft
-            activeSmsBanner = SmsBannerNotification(
-                messageId: messageID,
-                documentId: draft.backendDocumentId,
-                counterparty: draft.entry.party,
-                amountText: money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"),
-                maskedPhone: remoteSms.maskedPhone,
-                code: remoteSms.demoSmsCode
-            )
-            await bank.refreshActiveClientFromBackend()
             persist()
             return
         }
@@ -418,9 +462,9 @@ struct SmsBannerNotification: Identifiable, Equatable {
 
         let trimmed = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
+        let cid = threads[tIdx].clientId
 
-        if bank.isBackendConnected {
+        if draft.usesServer == true {
             do {
                 let confirmed = try await bank.api.confirmSms(
                     sessionId: sessionStr,
@@ -429,11 +473,12 @@ struct SmsBannerNotification: Identifiable, Equatable {
                     smsCode: trimmed
                 )
                 draft.status = .confirmed
+                draft.localDemoOtp = nil
                 draft.errorMessage = nil
                 threads[tIdx].messages[mIdx].draft = draft
                 threads[tIdx].tag = "Принят банком"
                 threads[tIdx].tagStyle = .success
-                threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждено SMS-кодом \(trimmed)"))
+                threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждаю платёж SMS-кодом"))
                 threads[tIdx].messages.append(
                     ChatMessage(
                         role: .agent,
@@ -487,7 +532,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
             threads[tIdx].tagStyle = .success
             activeSmsBanner = nil
             let balText = bank.activeAccount.map { money($0.balance, $0.currency) } ?? "—"
-            threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждено SMS-кодом \(trimmed)"))
+            threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждаю платёж SMS-кодом"))
             threads[tIdx].messages.append(
                 ChatMessage(
                     role: .agent,
@@ -513,10 +558,16 @@ struct SmsBannerNotification: Identifiable, Equatable {
               [.waiting, .smsSent].contains(draft.status) else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
-        if bank.isBackendConnected {
-            try? await bank.api.cancelDraft(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
-            await bank.refreshActiveClientFromBackend()
+        let cid = threads[tIdx].clientId
+        if draft.usesServer == true {
+            do {
+                try await bank.api.cancelDraft(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
+            } catch {
+                draft.errorMessage = error.localizedDescription
+                threads[tIdx].messages[mIdx].draft = draft
+                persist()
+                return
+            }
         } else {
             bank.appendLocalAudit(
                 eventType: "USER_CANCELLED",
@@ -548,6 +599,9 @@ struct SmsBannerNotification: Identifiable, Equatable {
 
     private func localGuardedReply(to query: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
         let lower = query.lowercased()
+        if lower.contains("налог") {
+            return (ChatMessage(role: .agent, text: "Для расчёта налогов нужны налоговый режим, период, доходы и расходы, а также уплаченные авансы. В симуляторе этих данных нет."), "Налоги", .info)
+        }
         let cid = bank.selectedClientId
         let sessStr = sessionId.uuidString
 
@@ -1295,6 +1349,43 @@ struct AgentChatView: View {
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.activeSmsBanner)
+        .sheet(item: $store.presentedRun) { presented in
+            NavigationStack {
+                ScrollView {
+                    if let message = store.activeMessages.first(where: { $0.id == presented.id }) {
+                        switch presented {
+                        case .payment:
+                            if let draft = message.draft {
+                                draftCard(draft, messageID: message.id).padding()
+                            }
+                        case .documents:
+                            VStack(alignment: .leading, spacing: 16) {
+                                ForEach(message.templates ?? []) { document in
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text(document.title).font(.headline)
+                                        ForEach(document.fields, id: \.label) { field in
+                                            draftRow(field.label, field.value ?? "Не заполнено")
+                                        }
+                                        Text("Черновик").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .padding()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                                }
+                            }.padding()
+                        }
+                    }
+                }
+                .navigationTitle({
+                    if case .payment = presented { return "Проверьте платёж" }
+                    return "Документы"
+                }())
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { store.presentedRun = nil }
+                } }
+            }
+        }
     }
 
     private func smsBannerView(_ banner: SmsBannerNotification) -> some View {
@@ -1302,7 +1393,7 @@ struct AgentChatView: View {
             HStack {
                 Image(systemName: "message.fill")
                     .foregroundStyle(.green)
-                Text("СООБЩЕНИЯ · СберБизнес")
+                Text("ТЕСТОВОЕ SMS · CHACHA")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1485,13 +1576,16 @@ struct AgentChatView: View {
                             .id(message.id)
                     }
                     if store.isSending {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Агент обращается к банковскому API…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(store.liveSteps.indices, id: \.self) { index in
+                                Label(store.liveSteps[index], systemImage: index == store.liveSteps.count - 1 ? "ellipsis.circle" : "checkmark.circle")
+                                    .font(.caption)
+                            }
+                            if store.liveSteps.isEmpty {
+                                ProgressView("Соединяюсь с сервером…").controlSize(.small)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 8)
                         .id("typing-indicator")
                     }
@@ -1500,6 +1594,9 @@ struct AgentChatView: View {
                 .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: store.liveSteps.count) { _, _ in
+                proxy.scrollTo("typing-indicator", anchor: .bottom)
+            }
             .onChange(of: store.activeMessages.count) { _, _ in
                 if let last = store.activeMessages.last {
                     withAnimation(.easeOut(duration: 0.2)) {
@@ -1549,8 +1646,11 @@ struct AgentChatView: View {
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    if let draft = message.draft {
-                        draftCard(draft, messageID: message.id)
+                    if message.draft != nil {
+                        Button("Открыть платёж") { store.presentedRun = .payment(message.id) }
+                    }
+                    if !(message.templates ?? []).isEmpty {
+                        Button("Открыть документы") { store.presentedRun = .documents(message.id) }
                     }
 
                     if let footnote = message.footnote {
@@ -1612,6 +1712,12 @@ struct AgentChatView: View {
                 if let destination = draft.entry.destination {
                     draftRow("Счёт получателя", destination, monospaced: true)
                 }
+                if let bankName = draft.entry.details["Банк получателя"] {
+                    draftRow("Банк получателя", bankName)
+                }
+                if !draft.counterpartyBic.isEmpty {
+                    draftRow("БИК", draft.counterpartyBic, monospaced: true)
+                }
                 draftRow("Назначение", draft.entry.purpose)
             }
             .padding(10)
@@ -1669,7 +1775,8 @@ struct AgentChatView: View {
 
             case .smsSent:
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Код отправлен на \(draft.maskedPhone). Введите 6-значный SMS-код:")
+                    Text(draft.localDemoOtp.map { "Тестовый код: \($0)" }
+                         ?? "SMS передано шлюзу на \(draft.maskedPhone). Введите код из телефона.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

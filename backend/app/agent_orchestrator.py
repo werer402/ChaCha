@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 
 from .audit import AuditLogger
+from .document_templates import TEMPLATES, template_fields
+from .progress import progress
 from .llm_config import LlmConfigStore
 from .llm_react_agent import run_claude_react_turn
 from .schemas import (
@@ -22,7 +24,13 @@ from .schemas import (
     AgentDraftCard,
     ApiCallTrace,
     ExecutionTrace,
+    TemplateDraft,
 )
+
+TAX_QUERY = re.compile(r"(?:какие|сколько|посчита\w*|рассчита\w*|расч[её]т|ставк\w*|срок\w*|долж\w*|нужно).{0,85}\bналог\w*|\bналог\w*.{0,55}(?:заплат\w*|уплат\w*|посчита\w*|рассчита\w*|сколько)", re.I)
+TEMPLATE_QUERY = re.compile(r"(?:заполн\w*|подстав\w*|автозаполн\w*).{0,75}(?:шаблон\w*|документ\w*|заявлен\w*)", re.I)
+PAYMENT_QUERY = re.compile(r"\b(?:перевед\w*|перевес\w*|заплат\w*|оплат\w*|отправ\w*\s+плат\w*|(?:создай|подготовь|сделай|проведи)\s+плат[её]ж\w*)\b", re.I)
+AMOUNT = r"[+-]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?"
 
 DEMO_JWT = "Bearer chacha-local- contour-jwt"
 
@@ -57,13 +65,21 @@ def _doc_attrs(doc: dict[str, Any]) -> dict[str, str]:
 
 def _stem_ru(word: str) -> str:
     w = word.lower().strip("«»\"'.,!?():;")
-    for suffix in ("ому", "ему", "ого", "его", "ами", "ями", "ой", "ей", "ом", "ем", "ую", "юю", "ам", "ям", "ах", "ях", "у", "ю", "а", "я", "е", "и", "ы"):
+    for suffix in ("ому", "ему", "ого", "его", "ами", "ями", "ой", "ей", "ом", "ем", "ую", "юю", "ам", "ям", "ах", "ях", "у", "ю", "а", "я", "е", "и", "ы", "й"):
         if len(w) > len(suffix) + 2 and w.endswith(suffix):
             return w[: -len(suffix)]
     return w
 
 
 OLLAMA_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fill_document_templates",
+            "description": "Заполнить стандартными данными из профиля шаблонные заявления последовательно. Только сохраняет черновики.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -172,6 +188,17 @@ class BankInternalClient:
         if idempotent:
             headers["X-Idempotency-Key"] = str(uuid.uuid4())
 
+        resource = path.rsplit("/", 1)[-1]
+        if resource == "counterparties":
+            progress("Проверяю справочник контрагентов")
+        elif resource == "balance":
+            progress("Проверяю остаток на счёте")
+        elif method == "POST" and resource == "documents":
+            progress("Создаю платёжный черновик")
+        elif method == "PATCH":
+            progress("Заполняю реквизиты платежа")
+        elif resource.isdigit() and "/clients/" in path:
+            progress("Загружаю профиль организации")
         t0 = time.perf_counter()
         transport = httpx.ASGITransport(app=self.asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
@@ -211,6 +238,9 @@ class AgentOrchestrator:
         self.ollama_url = os.getenv("CHACHA_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
         self.ollama_model = os.getenv("CHACHA_OLLAMA_MODEL", "qwen3:8b")
         self.ollama_timeout = float(os.getenv("CHACHA_OLLAMA_TIMEOUT", "18.0"))
+        self.qwen_url = os.getenv("CHACHA_QWEN_BASE_URL", "").rstrip("/")
+        self.qwen_model = os.getenv("CHACHA_QWEN_MODEL", "qwen3")
+        self.qwen_key = os.getenv("CHACHA_QWEN_API_KEY", "")
         self.sessions: dict[str, SessionContext] = {}
 
     def get_session(self, session_id: str, client_id: int) -> SessionContext:
@@ -247,10 +277,13 @@ class AgentOrchestrator:
         }
 
     async def _try_ollama_tool_plan(self, message: str, ctx: SessionContext) -> tuple[str, dict[str, Any]] | None:
-        status = await self.ollama_status()
-        model_tag = status.get("activeModel")
-        if not status.get("ready") or not model_tag:
-            return None
+        if self.qwen_url:
+            model_tag = self.qwen_model
+        else:
+            status = await self.ollama_status()
+            model_tag = status.get("activeModel")
+            if not status.get("ready") or not model_tag:
+                return None
 
         sys_prompt = (
             "Ты — банковский ИИ-оркестратор в защищённом контуре СДБО РБ. "
@@ -264,7 +297,7 @@ class AgentOrchestrator:
 
         for attempt in range(2):
             try:
-                async with httpx.AsyncClient(timeout=self.ollama_timeout) as client:
+                async with httpx.AsyncClient(timeout=self.ollama_timeout, trust_env=False) as client:
                     payload: dict[str, Any] = {
                         "model": model_tag,
                         "stream": False,
@@ -274,11 +307,20 @@ class AgentOrchestrator:
                     }
                     if "qwen3" in model_tag:
                         payload["think"] = False
-                    resp = await client.post(f"{self.ollama_url}/api/chat", json=payload)
+                    if self.qwen_url:
+                        payload.pop("options")
+                        payload.pop("think", None)
+                        payload.update(temperature=0, max_tokens=700, tool_choice="auto")
+                        headers = {"Authorization": f"Bearer {self.qwen_key}"} if self.qwen_key else {}
+                        resp = await client.post(f"{self.qwen_url}/chat/completions", json=payload, headers=headers)
+                    else:
+                        resp = await client.post(f"{self.ollama_url}/api/chat", json=payload)
                     if resp.status_code != 200:
                         return None
                     body = resp.json()
-                    tool_calls = body.get("message", {}).get("tool_calls") or []
+                    choices = body.get("choices") or []
+                    answer = choices[0].get("message", {}) if self.qwen_url and choices else body.get("message", {})
+                    tool_calls = answer.get("tool_calls") or []
                     if tool_calls:
                         fn = tool_calls[0].get("function", {})
                         name = fn.get("name", "")
@@ -321,12 +363,27 @@ class AgentOrchestrator:
         )
 
         lower = text.lower()
+        if TAX_QUERY.search(text):
+            trace.intent = "tax_requirements"
+            trace.gaps = ["Налоговый режим", "Отчётный период", "Доходы и расходы", "Оплаченные авансы"]
+            trace.decisionReason = "Банковский остаток не позволяет установить налоговое обязательство."
+            ctx.last_trace = trace
+            return AgentChatResponse(
+                sessionId=session_id, clientId=client_id, trace=trace, tag="Налоги", tagStyle="info",
+                reply="Для расчёта налогов нужны налоговый режим, отчётный период, данные об облагаемых доходах и расходах, а также уплаченные авансы. В симуляторе этих данных нет. Укажите режим и период или приложите налоговые данные.",
+                steps=["Определил налоговый запрос", "Запросил недостающие данные"],
+            )
+
+        template_request = bool(TEMPLATE_QUERY.search(text))
+        payment_request = bool(PAYMENT_QUERY.search(text))
+        progress("Разбираю запрос и выбираю действие")
 
         # 0. Check explicit cancellation of a waiting draft in chat ("нет", "отмена", "не надо", "стоп")
         if ctx.pending_draft and ctx.pending_draft.status in ("waiting", "sms_sent"):
             if re.search(r"\b(нет|отмен\w*|не надо|стоп|останов\w*)\b", lower):
                 doc_id = ctx.pending_draft.documentId
                 cp_name = ctx.pending_draft.counterpartyName
+                self.asgi_app.state.bank_store.revoke_sms(doc_id)
                 ctx.pending_draft.status = "cancelled"
                 ctx.pending_draft = None
                 ctx.awaiting_slot = None
@@ -410,7 +467,7 @@ class AgentOrchestrator:
             )
 
         # 3. Priority 1: OpenAI-compatible ReAct Agent (claude-sonnet-4-6 via xerosharc.site/v1)
-        if self.llm_config.has_valid_key:
+        if self.llm_config.has_valid_key and not (self.qwen_url or template_request or payment_request):
             try:
                 claude_resp = await run_claude_react_turn(
                     llm_config=self.llm_config,
@@ -438,7 +495,7 @@ class AgentOrchestrator:
                 trace.apiCalls.clear()
 
         # 4. Handle continuation of multi-turn slot-filling if awaiting_slot is active
-        if ctx.awaiting_slot and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|контрагент\w*)\b", lower):
+        if ctx.awaiting_slot and not template_request and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|контрагент\w*)\b", lower):
             slot_mode = ctx.awaiting_slot
             if slot_mode == "search_counterparty":
                 ctx.awaiting_slot = None
@@ -457,12 +514,22 @@ class AgentOrchestrator:
 
         # 4. Try Ollama (qwen3:8b / qwen2.5:7b) tool selection first; fallback to deterministic NLU if offline
         ollama_plan = await self._try_ollama_tool_plan(text, ctx)
-        if ollama_plan is not None:
+        if template_request and (ollama_plan is None or ollama_plan[0] != "fill_document_templates"):
+            trace.engine = "guarded-nlu-router"
+            progress("Выполняю встроенный сценарий")
+            resp = await self._exec_templates(bank, ctx, trace, text, preferred_account)
+        elif payment_request and (ollama_plan is None or ollama_plan[0] != "create_new_payment_draft"):
+            trace.engine = "guarded-nlu-router"
+            progress("Выполняю встроенный сценарий")
+            resp = await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
+        elif ollama_plan is not None:
             tool_name, tool_args = ollama_plan
-            trace.engine = f"ollama ({self.ollama_model})"
+            trace.engine = f"qwen ({self.qwen_model})" if self.qwen_url else f"ollama ({self.ollama_model})"
+            progress("Запускаю сценарий, выбранный моделью")
             resp = await self._dispatch_tool(tool_name, tool_args, text, bank, ctx, trace, preferred_account)
         else:
             trace.engine = "guarded-nlu-router"
+            progress("Выполняю встроенный сценарий")
             resp = await self._route_deterministic(text, bank, ctx, trace, preferred_account)
 
         ctx.last_trace = resp.trace
@@ -482,12 +549,14 @@ class AgentOrchestrator:
         if tool_name == "explain_previous_decision":
             return self._build_explanation_response(ctx, ctx.client_id)
         if tool_name == "check_balance_and_forecast":
-            return await self._exec_forecast_or_balance(
-                bank, ctx, trace, forecast=bool(tool_args.get("forecast_needed", True)), preferred_account=preferred_account
-            )
+            forecast = bool(re.search(r"хватит|прогноз|до конца месяца|кассов\w*\s+разрыв", raw_text, re.I))
+            if forecast or re.search(r"баланс|остат|сколько\s+(денег|средств|доступно)", raw_text, re.I):
+                return await self._exec_forecast_or_balance(
+                    bank, ctx, trace, forecast=forecast, preferred_account=preferred_account
+                )
         if tool_name == "list_client_counterparties":
             return await self._exec_list_counterparties(bank, ctx, trace, query=str(tool_args.get("query", "")))
-        if tool_name == "repeat_last_payment":
+        if tool_name == "repeat_last_payment" and re.search(r"повтор|продублир|такой\s+же", raw_text, re.I):
             ov = tool_args.get("override_amount")
             ov_dec = decimal.Decimal(str(ov)) if ov is not None else None
             return await self._exec_repeat_payment(
@@ -503,18 +572,53 @@ class AgentOrchestrator:
                 date_to=tool_args.get("date_to"),
                 preferred_account=preferred_account,
             )
-        if tool_name == "create_new_payment_draft":
+        if tool_name == "fill_document_templates" and TEMPLATE_QUERY.search(raw_text):
+            return await self._exec_templates(bank, ctx, trace, raw_text, preferred_account)
+        if tool_name == "create_new_payment_draft" and PAYMENT_QUERY.search(raw_text):
             return await self._exec_create_payment(
                 bank,
                 ctx,
                 trace,
                 raw_text=raw_text,
-                explicit_cp=tool_args.get("counterparty"),
-                explicit_amount=tool_args.get("amount"),
-                explicit_purpose=tool_args.get("purpose"),
                 preferred_account=preferred_account,
             )
         return await self._route_deterministic(raw_text, bank, ctx, trace, preferred_account)
+
+    async def _exec_templates(
+        self, bank: BankInternalClient, ctx: SessionContext, trace: ExecutionTrace,
+        query: str, preferred_account: str | None,
+    ) -> AgentChatResponse:
+        trace.intent = "fill_document_templates"
+        progress("Открываю режим документов")
+        code, profile, _ = await bank.request("GET", f"/api/v1/clients/{ctx.client_id}")
+        if code != 200:
+            return self._handle_api_error(ctx, trace, "профиля организации", code, profile)
+        query = query.lower()
+        selected = [
+            kind for kind, word in (("details", "реквизит"), ("notifications", "уведомлен"))
+            if word in query
+        ] or list(TEMPLATES)
+        accounts = profile.get("accounts", [])
+        account = preferred_account if preferred_account in accounts else next(iter(accounts), None)
+        drafts = []
+        steps = ["Открыл режим документов", "Получил данные профиля"]
+        for kind in selected:
+            title = TEMPLATES[kind]
+            step = f"Заполняю «{title}»"
+            progress(step)
+            draft = TemplateDraft(id=str(uuid.uuid4()), templateId=kind, title=title, fields=template_fields(kind, profile, account))
+            drafts.append(self.asgi_app.state.bank_store.save_template_draft(ctx.client_id, ctx.session_id, draft))
+            self.audit.log("TEMPLATE_FILLED", f"Сохранён черновик «{title}»", session_id=ctx.session_id,
+                           client_id=ctx.client_id, details={"templateId": kind, "draftId": draft.id})
+            steps.append(f"Заполнено «{title}»")
+        trace.facts.extend(f"Сохранён черновик «{draft.title}»." for draft in drafts)
+        trace.gaps = [f"{draft.title}: {field.label}" for draft in drafts for field in draft.fields if not field.value]
+        trace.decisionReason = "Поля взяты из профиля банка. Заявления сохранены черновиками."
+        return AgentChatResponse(
+            sessionId=ctx.session_id, clientId=ctx.client_id, trace=trace, templateDrafts=drafts, steps=steps,
+            reply="Черновики заполнены данными профиля. Их можно открыть и проверить.",
+            tag="Документы", tagStyle="success",
+        )
 
     async def _route_deterministic(
         self,
@@ -976,9 +1080,6 @@ class AgentOrchestrator:
         trace: ExecutionTrace,
         *,
         raw_text: str,
-        explicit_cp: str | None = None,
-        explicit_amount: float | int | str | None = None,
-        explicit_purpose: str | None = None,
         preferred_account: str | None = None,
     ) -> AgentChatResponse:
         trace.intent = "create_payment"
@@ -1006,24 +1107,15 @@ class AgentOrchestrator:
         if cp_code >= 500:
             return self._handle_api_error(ctx, trace, "справочника контрагентов", cp_code, cps)
 
-        # Parse amount from explicit arg or text (avoid matching UNP 9-digit numbers or contract numbers after №)
-        amt_dec: decimal.Decimal | None = ctx.partial_amount
-        if explicit_amount is not None:
-            try:
-                amt_dec = decimal.Decimal(str(explicit_amount))
-            except Exception:
-                pass
-        if amt_dec is None:
-            cleaned_for_amt = re.sub(r"№\s*\d+", "", raw_text)
-            cleaned_for_amt = re.sub(r"\b\d{9}\b", "", cleaned_for_amt)
-            m_amt = re.search(
-                r"(?<!\d)(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:byn|бел\w*\s*руб\w*|руб\w*|р\.?\b)?",
-                cleaned_for_amt.lower(),
-            )
-            if m_amt:
-                cand = decimal.Decimal(m_amt.group(1).replace(",", "."))
-                if cand > 0:
-                    amt_dec = cand
+        # Treat the typed amount and the bank directory as the source of payment details.
+        literal = re.sub(r"№\s*\d+|\b\d{9}\b", "", raw_text)
+        explicit_values = re.findall(rf"(?<![\d.,+-])({AMOUNT})\s*(?:byn\b|руб(?:лей|ля)?\b)", literal, re.I)
+        values = explicit_values or re.findall(rf"(?<![\d.,+-])({AMOUNT})(?![\d.,])", literal)
+        amt_dec = ctx.partial_amount if not values else None
+        if len(values) == 1:
+            amt_dec = decimal.Decimal(re.sub(r"\s", "", values[0]).replace(",", "."))
+        if amt_dec is not None and not amt_dec.is_finite():
+            amt_dec = None
 
         if amt_dec is not None and amt_dec <= 0:
             trace.gaps.append(f"Передана неположительная сумма: {amt_dec}")
@@ -1038,11 +1130,11 @@ class AgentOrchestrator:
             )
 
         # Match counterparty
-        search_str = f"{explicit_cp or ''} {raw_text} {ctx.partial_counterparty or ''}".strip()
+        search_str = f"{raw_text} {ctx.partial_counterparty or ''}".strip()
         matched_cps = self._match_counterparty_in_text(search_str, cps if isinstance(cps, list) else [])
 
         # Extract purpose if mentioned ("за ...", "назначение ...")
-        purpose = explicit_purpose or ctx.partial_purpose
+        purpose = ctx.partial_purpose
         if not purpose:
             m_purp = re.search(r"\b(за\s+[а-яёa-z0-9\s№.-]{3,60}|оплата\s+[а-яёa-z0-9\s№.-]{3,60})", raw_text, re.I)
             if m_purp:
@@ -1050,7 +1142,7 @@ class AgentOrchestrator:
 
         # Check missing required parameters -> ask clarifying question! (Ambiguity rubric 4/4 + 4/4!)
         missing_parts: list[str] = []
-        if not matched_cps:
+        if len(matched_cps) != 1:
             missing_parts.append("**получателя** (из справочника контрагентов)")
         if amt_dec is None:
             missing_parts.append("**сумму платежа в BYN**")
@@ -1058,7 +1150,7 @@ class AgentOrchestrator:
         if missing_parts:
             ctx.awaiting_slot = "payment_details"
             ctx.partial_amount = amt_dec
-            if matched_cps:
+            if len(matched_cps) == 1:
                 ctx.partial_counterparty = matched_cps[0]["name"]
             if purpose:
                 ctx.partial_purpose = purpose
@@ -1152,7 +1244,7 @@ class AgentOrchestrator:
             },
             idempotent=True,
         )
-        if create_code >= 500:
+        if create_code != 201:
             return self._handle_api_error(ctx, trace, "создания черновика документа", create_code, create_body)
         doc_id = int(create_body["id"])
 
@@ -1178,7 +1270,7 @@ class AgentOrchestrator:
                 ],
             },
         )
-        if patch_code >= 500:
+        if patch_code != 200:
             return self._handle_api_error(ctx, trace, "заполнения реквизитов черновика", patch_code, patch_body)
         if patch_code >= 400:
             msg = patch_body.get("message", "Ошибка валидации реквизитов")

@@ -1,15 +1,20 @@
 """Agent, SMS Confirmation, Whisper STT, Audit Log, and Jury Fault Injection routers."""
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 import uuid
 from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 
 from .agent_orchestrator import DEMO_JWT, AgentOrchestrator
 from .audit import AuditLogger
 from .bank_store import BankStore
+from .progress import receiver
 from .schemas import (
     AgentCancelRequest,
     AgentChatRequest,
@@ -44,8 +49,44 @@ def create_agent_and_demo_router(
             preferred_account=body.preferredAccount,
         )
 
+    @router.post("/api/agent/chat/stream")
+    async def stream_chat(body: AgentChatRequest) -> StreamingResponse:
+        async def events():
+            queue: asyncio.Queue[dict] = asyncio.Queue()
+
+            async def run() -> None:
+                token = receiver.set(lambda label: queue.put_nowait({"type": "step", "label": label}))
+                try:
+                    result = await agent_chat(body)
+                    queue.put_nowait({"type": "result", "response": result.model_dump()})
+                except Exception:
+                    logging.getLogger(__name__).exception("Agent run failed")
+                    queue.put_nowait({"type": "error", "label": "Не удалось выполнить сценарий. Проверьте сервер."})
+                finally:
+                    receiver.reset(token)
+
+            task = asyncio.create_task(run())
+            try:
+                while True:
+                    event = await queue.get()
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+                    if event["type"] != "step":
+                        break
+            finally:
+                task.cancel()
+
+        return StreamingResponse(events(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    def require_pending(body: AgentSmsRequest | AgentConfirmSmsRequest | AgentCancelRequest, statuses: tuple[str, ...]):
+        ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        if not ctx.pending_draft or ctx.pending_draft.documentId != body.documentId or ctx.pending_draft.status not in statuses:
+            raise HTTPException(status_code=409, detail="Платёжный черновик не ожидает этого действия в текущем чате.")
+        return ctx
+
     @router.post("/api/agent/request-sms", response_model=RequestSmsResponse)
     async def agent_request_sms(body: AgentSmsRequest) -> RequestSmsResponse:
+        ctx = require_pending(body, ("waiting", "sms_sent"))
         req_id = str(uuid.uuid4())
         transport = httpx.ASGITransport(app=asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
@@ -61,16 +102,19 @@ def create_agent_and_demo_router(
             detail = resp.json().get("message", "Не удалось запросить SMS-код")
             raise HTTPException(status_code=resp.status_code, detail=detail)
 
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "sms_sent"
+        else:
+            store.revoke_sms(body.documentId)
+            raise HTTPException(status_code=409, detail="Подтверждение платежа отменено.")
         return RequestSmsResponse(**resp.json())
 
     @router.post("/api/agent/confirm-sms", response_model=AgentConfirmSmsResponse)
     async def agent_confirm_sms(body: AgentConfirmSmsRequest) -> AgentConfirmSmsResponse:
+        ctx = require_pending(body, ("sms_sent",))
         audit.log(
-            "USER_CONFIRMED",
-            f"Пользователь ввёл SMS-код и подтвердил отправку документа #{body.documentId}",
+            "USER_SUBMITTED_OTP",
+            f"Отправлена попытка проверки кода для документа #{body.documentId}",
             session_id=body.sessionId,
             client_id=body.clientId,
             details={"documentId": body.documentId, "signType": "OTP_SMS"},
@@ -99,6 +143,9 @@ def create_agent_and_demo_router(
                 detail = sign_resp.json().get("message", "Ошибка проверки SMS-кода или подписания")
                 raise HTTPException(status_code=sign_resp.status_code, detail=detail)
 
+            audit.log("USER_CONFIRMED", f"Подтверждён документ #{body.documentId}",
+                      session_id=body.sessionId, client_id=body.clientId,
+                      details={"documentId": body.documentId, "signType": "OTP_SMS"})
             signed_doc = sign_resp.json()
             attrs = {a["enumName"]: a["value"] for a in signed_doc.get("attributes", [])}
             acc_num = attrs.get("COMMON_COLUMNS_CUSTOMER_ACCOUNT", "")
@@ -115,7 +162,6 @@ def create_agent_and_demo_router(
             )
             updated_balance = bal_resp.json().get("balance", "0.00") if bal_resp.status_code == 200 else "0.00"
 
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "confirmed"
             ctx.pending_draft = None
@@ -138,10 +184,10 @@ def create_agent_and_demo_router(
 
     @router.post("/api/agent/cancel")
     async def agent_cancel_draft(body: AgentCancelRequest) -> dict[str, Any]:
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
-        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
-            ctx.pending_draft.status = "cancelled"
-            ctx.pending_draft = None
+        ctx = require_pending(body, ("waiting", "sms_sent"))
+        store.revoke_sms(body.documentId)
+        ctx.pending_draft.status = "cancelled"
+        ctx.pending_draft = None
 
         audit.log(
             "USER_CANCELLED",

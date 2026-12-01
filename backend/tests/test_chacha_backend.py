@@ -239,6 +239,50 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         faults_after = self.client.get("/api/demo/faults").json()
         self.assertFalse(faults_after["documents500"])
 
+    def test_06_claude_sonnet_react_loop_with_mocked_completion(self) -> None:
+        from unittest.mock import AsyncMock
+
+        llm_cfg = self.app.state.orchestrator.llm_config
+        llm_cfg.update(
+            api_key="sk-test-valid-key-123456",
+            base_url="https://xerosharc.site/v1",
+            model="claude-sonnet-4-6",
+            persist_to_env=False,
+        )
+
+        # Simulate a 3-step Claude ReAct execution: search_documents -> create_payment_draft -> final
+        step_responses = [
+            '{"type":"tool_call","thought":"Ищу последний платёж Альфе","tool":"search_documents","args":{"limit":10}}',
+            (
+                '{"type":"tool_call","thought":"Создаю черновик на 840.50 BYN","tool":"create_payment_draft",'
+                '"args":{"customer_account":"BY03BPSB30121692710539330020","counterparty_name":"ООО Альфа",'
+                '"counterparty_unp":"200000101","counterparty_account":"BY02BPSB30121962750139330000",'
+                '"counterparty_bank":"ОАО \'СБЕР БАНК\' Г.МИНСК","counterparty_bic":"BPSBBY2X",'
+                '"amount":"840.50","purpose":"Доплата по договору № 12 от 02.11.2026 за товары"}}'
+            ),
+            (
+                '{"type":"final","intent":"repeat_payment",'
+                '"reply":"Черновик платежа для ООО Альфа на 840,50 BYN подготовлен. Подтвердите отправку одноразовым SMS-кодом.",'
+                '"footnote":"Без ввода SMS-кода документ не отправляется в АБС.",'
+                '"tag":"Черновик · 840,50 BYN","tag_style":"warning",'
+                '"facts":["Последний платёж ООО Альфа: 840.50 BYN от 12.11.2026","Остаток на счёте: 19830.00 BYN"],'
+                '"assumptions":["Сумма и назначение актуальны"],'
+                '"gaps":[],"decision_reason":"Выполнена цепочка search_documents -> create_payment_draft"}'
+            ),
+        ]
+        llm_cfg.chat_completion = AsyncMock(side_effect=step_responses)  # type: ignore[method-assign]
+
+        resp = self.client.post(
+            "/api/agent/chat",
+            json={"sessionId": "sess-claude", "clientId": 2000000020, "message": "Повтори последний платёж Альфе"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertIn("claude-sonnet-4-6", body["trace"]["engine"])
+        self.assertIsNotNone(body["draft"])
+        self.assertEqual(body["draft"]["amount"], "840.50")
+        self.assertEqual(len(body["trace"]["apiCalls"]), 4)  # GET /documents + GET /balance + POST /documents + PATCH /documents
+
 
 if __name__ == "__main__":
     unittest.main()

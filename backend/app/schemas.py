@@ -180,6 +180,14 @@ class FaultConfig(BaseModel):
     sign500: bool = False
 
 
+class LlmConfigUpdateRequest(BaseModel):
+    apiKey: str | None = None
+    baseUrl: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+    persistToEnv: bool = True
+
+
 class AuditEntry(BaseModel):
     id: int
     timestamp: str

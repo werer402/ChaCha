@@ -5,6 +5,7 @@ dist/
 voice-models/
 __pycache__/
 .DS_Store
+backend/.env
 backend/.venv/
 backend/data/audit.sqlite3
 iOS/ChaCha.xcodeproj/xcuserdata/

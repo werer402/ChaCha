@@ -318,8 +318,22 @@ struct SmsBannerNotification: Identifiable, Equatable {
             persist()
             return
         } catch {
-            // Seamless fallback to local guarded contour on iPhone when laptop server is offline
+            // Seamless fallback when laptop server is offline
             bank.isBackendConnected = false
+        }
+
+        // Priority 2: Direct iPhone -> xerosharc.site/v1 (claude-sonnet-4-6) ReAct Agent when API key is configured!
+        if bank.api.hasDirectLlmKey,
+           let directTuple = await directClaudeReactTurn(text: text, sessionId: sessionUUID, bank: bank),
+           let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            let (replyMsg, tag, style) = directTuple
+            threads[curIdx].messages.append(replyMsg)
+            threads[curIdx].tag = tag
+            threads[curIdx].tagStyle = style
+            threads[curIdx].updatedAt = .now
+            promoteThread(at: curIdx)
+            persist()
+            return
         }
 
         if let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
@@ -963,6 +977,230 @@ struct SmsBannerNotification: Identifiable, Equatable {
         if let encoded = try? JSONEncoder().encode(threads) {
             defaults.set(encoded, forKey: storageKey)
         }
+    }
+
+    @MainActor
+    private func directClaudeReactTurn(text: String, sessionId: UUID, bank: Bank) async -> (ChatMessage, String, ChatTagStyle)? {
+        let cid = bank.selectedClientId
+        let sessStr = sessionId.uuidString
+        let lower = text.lowercased()
+
+        // Hard negative amount guardrail before LLM
+        if text.range(of: #"(?:^|\s)-\d+"#, options: .regularExpression) != nil {
+            return nil // Delegate to deterministic guardrail
+        }
+        // If active waiting draft and user says cancel
+        if let active = threads.first(where: { $0.id == sessionId }),
+           let lastDraftMsg = active.messages.last(where: { $0.draft != nil && [.waiting, .smsSent].contains($0.draft!.status) }),
+           ["нет", "отмена", "отменить", "стоп"].contains(where: { lower.contains($0) }) {
+            await cancelDraft(messageID: lastDraftMsg.id, bank: bank)
+            return nil
+        }
+
+        bank.appendLocalAudit(
+            eventType: "INTENT_RECEIVED",
+            summary: "Запрос в \(bank.api.llmModel): «\(text.prefix(80))»",
+            sessionId: sessStr
+        )
+
+        let prevExplain = lastLocalExplanation[cid] ?? "нет предыдущего хода"
+        let sysPrompt = """
+        Ты — ChaCha, банковский ИИ-агент управления бизнес-банком ИП и ЮЛ (ОАО «Сбер Банк» г. Минск, БИК BPSBBY2X).
+        Активный клиент ID: \(cid) (\(bank.activeClient.name), УНП \(bank.activeClient.unp)).
+        Правила:
+        1. НИКОГДА не выдумывай балансы, операции, УНП или IBAN — получай их только инструментами API!
+        2. У тебя НЕТ инструмента подписания/перевода. Для подготовки платежа вызови `create_payment_draft` (создаст черновик в статусе 17010 «Готов к подписанию») и попроси клиента подтвердить отправку одноразовым SMS-кодом.
+        3. Если не указан получатель ИЛИ сумма («переведи денег») — НЕ вызывай `create_payment_draft`, сначала вызови `list_counterparties` и уточни получателя и сумму в BYN.
+        4. Для прогноза («хватит ли денег до конца месяца?») вызови `get_balances` и `search_documents`, приведи точные цифры, явно раздели Факты (из API), Допущения и Пробелы данных (если документов 0 — укажи, что регулярные расходы оценить нельзя).
+        5. При ошибке API 500 понятно объясни сбой и предложи альтернативу.
+        6. На вопрос «Почему ты так решил?» воспроизведи шаги API, факты, допущения и логику (контекст прошлого хода: \(prevExplain)).
+
+        Инструменты (по одному за шаг):
+        - `get_balances`: args `{}`
+        - `list_counterparties`: args `{}`
+        - `search_documents`: args `{}`
+        - `create_payment_draft`: args `{"customer_account":"BY...","counterparty_name":"...","counterparty_unp":"...","counterparty_account":"BY...","counterparty_bic":"BPSBBY2X","amount":"840.50","purpose":"..."}`
+
+        Отвечай СТРОГО одним JSON-объектом без markdown вокруг:
+        Либо вызов инструмента:
+        {"type":"tool_call","tool":"имя_инструмента","args":{}}
+        Либо финальный ответ:
+        {"type":"final","reply":"текст ответа на русском","footnote":"краткая сноска","tag":"короткий тег","tag_style":"info|warning|success|neutral","explanation":"1. Вызовы API: ... 2. Факты: ... 3. Допущения: ..."}
+        """
+
+        var msgs: [[String: String]] = [["role": "system", "content": sysPrompt]]
+        if let thread = threads.first(where: { $0.id == sessionId }) {
+            for m in thread.messages.dropLast().suffix(4) {
+                msgs.append(["role": m.role == .user ? "user" : "assistant", "content": m.text])
+            }
+        }
+        msgs.append(["role": "user", "content": text])
+
+        var stepsLog: [String] = []
+        var createdDraft: ChatPaymentDraft? = nil
+
+        for _ in 0..<6 {
+            guard let raw = try? await bank.api.directLlmCompletion(messages: msgs, temperature: 0.2) else {
+                return nil
+            }
+            guard let json = Self.parseJsonDict(raw), let kind = json["type"] as? String else {
+                return nil
+            }
+
+            if kind == "tool_call" {
+                let tool = (json["tool"] as? String) ?? ""
+                let args = (json["args"] as? [String: Any]) ?? [:]
+                let (obs, stepTitle, draftMaybe) = executeLocalToolForClaude(tool: tool, args: args, cid: cid, sessStr: sessStr, bank: bank)
+                stepsLog.append(stepTitle)
+                if let draftMaybe { createdDraft = draftMaybe }
+                msgs.append(["role": "assistant", "content": raw])
+                msgs.append(["role": "user", "content": "[OBSERVATION \(tool)]: \(obs)"])
+                continue
+            }
+
+            if kind == "final" {
+                let reply = (json["reply"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !reply.isEmpty else { return nil }
+                let footnote = json["footnote"] as? String
+                let tag = String(((json["tag"] as? String) ?? "Диалог").prefix(26))
+                let styleStr = (json["tag_style"] as? String) ?? (createdDraft != nil ? "warning" : "info")
+                let style = ChatTagStyle(rawValue: styleStr) ?? .info
+                if let exp = json["explanation"] as? String, !exp.isEmpty {
+                    lastLocalExplanation[cid] = exp
+                }
+                if stepsLog.isEmpty { stepsLog.append("LLM \(bank.api.llmModel)") }
+                bank.appendLocalAudit(
+                    eventType: "LLM_FINAL_ANSWER",
+                    summary: "\(bank.api.llmModel) сформировал ответ (шагов API: \(stepsLog.count))",
+                    sessionId: sessStr
+                )
+                return (
+                    ChatMessage(
+                        role: .agent,
+                        text: cleanMarkdown(reply),
+                        steps: stepsLog,
+                        draft: createdDraft,
+                        footnote: footnote
+                    ),
+                    tag,
+                    style
+                )
+            }
+        }
+        return nil
+    }
+
+    private func executeLocalToolForClaude(
+        tool: String,
+        args: [String: Any],
+        cid: Int,
+        sessStr: String,
+        bank: Bank
+    ) -> (String, String, ChatPaymentDraft?) {
+        if bank.faults.global500 {
+            bank.appendLocalAudit(eventType: "API_ERROR", summary: "\(tool) → 500", statusCode: 500, sessionId: sessStr)
+            return ("{\"statusCode\":500,\"error\":\"Internal Server Error (симуляция сбоя АБС)\"}", "\(tool) → 500", nil)
+        }
+        switch tool {
+        case "get_balances":
+            if bank.faults.balance500 {
+                bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /balance → 500", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 500, sessionId: sessStr)
+                return ("{\"statusCode\":500,\"error\":\"Сервис остатков АБС временно недоступен (HTTP 500)\"}", "GET /balance → 500", nil)
+            }
+            let arr = bank.accounts.map { ["accountNumber": $0.id, "name": $0.name, "balance": String(format: "%.2f", Double($0.balance) / 100.0), "currency": $0.currency] }
+            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance ×\(arr.count) → 200", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 200, sessionId: sessStr)
+            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "accounts": arr])) ?? Data()
+            return (String(data: data, encoding: .utf8) ?? "{}", "GET /balance ×\(arr.count)", nil)
+
+        case "list_counterparties":
+            if bank.faults.counterparties500 {
+                return ("{\"statusCode\":500,\"error\":\"Справочник контрагентов недоступен (HTTP 500)\"}", "GET /counterparties → 500", nil)
+            }
+            let arr = bank.counterparties.map { ["id": $0.counterpartyId, "name": $0.name, "unp": $0.unp, "account": $0.account, "bank": $0.bank, "bic": $0.bic] }
+            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /counterparties → 200 (\(arr.count))", method: "GET", endpoint: "/api/v1/clients/\(cid)/counterparties", statusCode: 200, sessionId: sessStr)
+            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "counterparties": arr])) ?? Data()
+            return (String(data: data, encoding: .utf8) ?? "{}", "GET /counterparties (\(arr.count))", nil)
+
+        case "search_documents":
+            if bank.faults.documents500 {
+                bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /documents → 500", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 500, sessionId: sessStr)
+                return ("{\"statusCode\":500,\"error\":\"Сервис истории документов ДБО вернул HTTP 500\"}", "GET /documents → 500", nil)
+            }
+            let formatter = DateFormatter()
+            formatter.dateFormat = "dd.MM.yyyy"
+            let arr = bank.entries.map { e in
+                [
+                    "documentId": e.backendDocumentId ?? 0,
+                    "date": formatter.string(from: e.date),
+                    "party": e.party,
+                    "unp": e.details["УНП"] ?? "",
+                    "customerAccount": e.account ?? "",
+                    "counterpartyAccount": e.destination ?? "",
+                    "bic": e.details["БИК банка"] ?? "BPSBBY2X",
+                    "amount": String(format: "%.2f", Double(e.amount ?? 0) / 100.0),
+                    "purpose": e.purpose,
+                    "status": e.status.caption,
+                ] as [String: Any]
+            }
+            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /documents → 200 (\(arr.count) док.)", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
+            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "count": arr.count, "documents": arr])) ?? Data()
+            return (String(data: data, encoding: .utf8) ?? "{}", "GET /documents (\(arr.count))", nil)
+
+        case "create_payment_draft":
+            let amtStr = String(describing: args["amount"] ?? "")
+            guard let amtCents = cents(amtStr), amtCents > 0 else {
+                return ("{\"statusCode\":422,\"error\":\"Сумма должна быть строго больше 0.00 BYN\"}", "PATCH /documents → 422", nil)
+            }
+            let custAcc = (args["customer_account"] as? String) ?? bank.activeAccount?.id ?? ""
+            let cpName = (args["counterparty_name"] as? String) ?? ""
+            let cpUnp = (args["counterparty_unp"] as? String) ?? ""
+            let cpAcc = (args["counterparty_account"] as? String) ?? ""
+            let cpBic = (args["counterparty_bic"] as? String) ?? "BPSBBY2X"
+            let purpose = (args["purpose"] as? String) ?? "Оплата по договору"
+            guard !custAcc.isEmpty, !cpName.isEmpty, !cpAcc.isEmpty else {
+                return ("{\"statusCode\":400,\"error\":\"Не заполнены обязательные реквизиты получателя или счёта\"}", "POST /documents → 400", nil)
+            }
+            let docId = Int.random(in: 20096001...20096999)
+            let entry = Entry(
+                backendDocumentId: docId,
+                status: .pending,
+                title: "Платёжное поручение №\(docId)",
+                party: cpName,
+                purpose: purpose,
+                account: custAcc,
+                destination: cpAcc,
+                amount: amtCents,
+                currency: "BYN",
+                details: ["УНП": cpUnp, "БИК банка": cpBic]
+            )
+            bank.saveDraft(entry)
+            let avail = bank.accounts.first(where: { $0.id == custAcc })?.balance ?? 0
+            let draft = ChatPaymentDraft(entry: entry, backendDocumentId: docId, counterpartyUnp: cpUnp, counterpartyBic: cpBic, status: .waiting)
+            let obsObj: [String: Any] = [
+                "statusCode": 200,
+                "documentId": docId,
+                "status": "17010 Готов к подписанию",
+                "availableBalanceBYN": String(format: "%.2f", Double(avail) / 100.0),
+                "insufficientFunds": avail < amtCents,
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: obsObj)) ?? Data()
+            return (String(data: data, encoding: .utf8) ?? "{}", "POST+PATCH /documents → #\(docId)", draft)
+
+        default:
+            return ("{\"statusCode\":400,\"error\":\"Неизвестный инструмент\"}", tool, nil)
+        }
+    }
+
+    private static func parseJsonDict(_ raw: String) -> [String: Any]? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}") {
+            text = String(text[start...end])
+        }
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
     }
 
     private static func seedThreads() -> [ChatThread] {

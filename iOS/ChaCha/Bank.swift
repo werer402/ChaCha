@@ -334,12 +334,14 @@ private struct BundledSeedRoot: Decodable {
             isBackendConnected = true
             faults = health.faults
             backendStatusText = "FastAPI подключён (\(health.clientsLoaded) клиентов)"
-            if health.ollama.ready, let active = health.ollama.activeModel {
+            if let llm = health.llm, llm.configured {
+                ollamaStatusText = "LLM: \(llm.model) (\(llm.maskedKey))"
+            } else if health.ollama.ready, let active = health.ollama.activeModel {
                 ollamaStatusText = "Ollama: \(active)"
-            } else if health.ollama.connected {
-                ollamaStatusText = "Ollama запущена (модель не скачана → Guarded NLU)"
+            } else if api.hasDirectLlmKey {
+                ollamaStatusText = "Прямой API: \(api.llmModel)"
             } else {
-                ollamaStatusText = "Ollama офлайн → Guarded NLU"
+                ollamaStatusText = "Ключ LLM не задан → Guarded NLU"
             }
             whisperReady = health.whisper.ready
             await refreshActiveClientFromBackend()

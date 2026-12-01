@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 
 from .audit import AuditLogger
+from .llm_config import LlmConfigStore
+from .llm_react_agent import run_claude_react_turn
 from .schemas import (
     AgentChatResponse,
     AgentDraftCard,
@@ -197,9 +199,15 @@ class BankInternalClient:
 
 
 class AgentOrchestrator:
-    def __init__(self, asgi_app: Any, audit: AuditLogger) -> None:
+    def __init__(
+        self,
+        asgi_app: Any,
+        audit: AuditLogger,
+        llm_config: LlmConfigStore | None = None,
+    ) -> None:
         self.asgi_app = asgi_app
         self.audit = audit
+        self.llm_config = llm_config or LlmConfigStore()
         self.ollama_url = os.getenv("CHACHA_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
         self.ollama_model = os.getenv("CHACHA_OLLAMA_MODEL", "qwen3:8b")
         self.ollama_timeout = float(os.getenv("CHACHA_OLLAMA_TIMEOUT", "18.0"))
@@ -401,7 +409,35 @@ class AgentOrchestrator:
                 tagStyle="warning",
             )
 
-        # 3. Handle continuation of multi-turn slot-filling if awaiting_slot is active
+        # 3. Priority 1: OpenAI-compatible ReAct Agent (claude-sonnet-4-6 via xerosharc.site/v1)
+        if self.llm_config.has_valid_key:
+            try:
+                claude_resp = await run_claude_react_turn(
+                    llm_config=self.llm_config,
+                    bank_client=bank,
+                    ctx=ctx,
+                    trace=trace,
+                    audit=self.audit,
+                    user_message=text,
+                    preferred_account=preferred_account,
+                )
+                if claude_resp is not None:
+                    ctx.awaiting_slot = None
+                    ctx.last_trace = claude_resp.trace
+                    ctx.history.extend(
+                        [{"role": "user", "content": text}, {"role": "assistant", "content": claude_resp.reply}]
+                    )
+                    return claude_resp
+            except Exception as exc:
+                self.audit.log(
+                    "LLM_FALLBACK",
+                    f"Сбой вызова внешнего LLM ({self.llm_config.model}): {str(exc)[:140]} → переход на резервный контур",
+                    session_id=session_id,
+                    client_id=client_id,
+                )
+                trace.apiCalls.clear()
+
+        # 4. Handle continuation of multi-turn slot-filling if awaiting_slot is active
         if ctx.awaiting_slot and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|контрагент\w*)\b", lower):
             slot_mode = ctx.awaiting_slot
             if slot_mode == "search_counterparty":

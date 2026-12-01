@@ -29,11 +29,20 @@ struct RemoteWhisperStatus: Codable {
     var ready: Bool
 }
 
+struct RemoteLlmSummary: Codable {
+    var configured: Bool
+    var maskedKey: String
+    var baseUrl: String
+    var model: String
+    var temperature: Double
+}
+
 struct BackendHealthResponse: Codable {
     var status: String
     var clientsLoaded: Int
     var accountsLoaded: Int
     var faults: RemoteFaultConfig
+    var llm: RemoteLlmSummary?
     var ollama: RemoteOllamaStatus
     var whisper: RemoteWhisperStatus
 }
@@ -205,6 +214,9 @@ enum BackendError: LocalizedError {
 
 final class BackendClient {
     static let serverURLKey = "ChaCha.iOS.serverURL.v1"
+    static let llmApiKeyKey = "ChaCha.iOS.llmApiKey.v1"
+    static let llmBaseURLKey = "ChaCha.iOS.llmBaseURL.v1"
+    static let llmModelKey = "ChaCha.iOS.llmModel.v1"
 
     var baseURLString: String {
         get {
@@ -214,6 +226,32 @@ final class BackendClient {
         set {
             UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.serverURLKey)
         }
+    }
+
+    var llmApiKey: String {
+        get { (UserDefaults.standard.string(forKey: Self.llmApiKeyKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmApiKeyKey) }
+    }
+
+    var llmBaseURL: String {
+        get {
+            let v = (UserDefaults.standard.string(forKey: Self.llmBaseURLKey) ?? "https://xerosharc.site/v1").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "https://xerosharc.site/v1" : (v.hasSuffix("/") ? String(v.dropLast()) : v)
+        }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmBaseURLKey) }
+    }
+
+    var llmModel: String {
+        get {
+            let v = (UserDefaults.standard.string(forKey: Self.llmModelKey) ?? "claude-sonnet-4-6").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "claude-sonnet-4-6" : v
+        }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmModelKey) }
+    }
+
+    var hasDirectLlmKey: Bool {
+        let k = llmApiKey
+        return !k.isEmpty && !["ключ", "paste_your_api_key_here", "none"].contains(k.lowercased())
     }
 
     private func makeURL(_ path: String) throws -> URL {
@@ -411,5 +449,56 @@ final class BackendClient {
         }
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         return (obj?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    func pushLlmConfigToBackend() async throws -> RemoteLlmSummary {
+        var req = URLRequest(url: try makeURL("/api/demo/llm-config"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "apiKey": llmApiKey,
+            "baseUrl": llmBaseURL,
+            "model": llmModel,
+            "temperature": 0.2,
+            "persistToEnv": true,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            throw BackendError.serverError(500, "Сервер ноутбука недоступен")
+        }
+        return try JSONDecoder().decode(RemoteLlmSummary.self, from: data)
+    }
+
+    func directLlmCompletion(messages: [[String: String]], temperature: Double = 0.2, timeout: TimeInterval = 35.0) async throws -> String {
+        guard hasDirectLlmKey else {
+            throw BackendError.serverError(401, "Вставьте API-ключ в Пульте жюри")
+        }
+        guard let url = URL(string: "\(llmBaseURL)/chat/completions") else {
+            throw BackendError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(llmApiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": llmModel,
+            "messages": messages,
+            "temperature": temperature,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw BackendError.invalidURL }
+        if http.statusCode != 200 {
+            let raw = String(data: data, encoding: .utf8) ?? ""
+            throw BackendError.serverError(http.statusCode, "HTTP \(http.statusCode): \(raw.prefix(160))")
+        }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = root["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any],
+              let content = msg["content"] as? String else {
+            throw BackendError.serverError(502, "Пустой ответ от модели")
+        }
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

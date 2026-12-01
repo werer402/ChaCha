@@ -2,22 +2,130 @@ import SwiftUI
 
 struct JuryPanelView: View {
     @Bindable var bank: Bank
+    @State private var llmApiKey: String = ""
+    @State private var llmBaseURL: String = "https://xerosharc.site/v1"
+    @State private var llmModel: String = "claude-sonnet-4-6"
+    @State private var showKeyPlain = false
+    @State private var testingLlm = false
+    @State private var llmTestResult: String? = nil
+    @State private var llmTestOk = false
+
     @State private var serverURL: String = ""
     @State private var checkingServer = false
     @State private var expandedAuditIds: Set<Int> = []
 
     var body: some View {
         List {
+            llmConfigSection
             serverSection
             clientPickerSection
             faultInjectionSection
             auditLogSection
         }
-        .navigationTitle("Пульт жюри и Аудит")
+        .navigationTitle("Пульт жюри и Настройки")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            llmApiKey = bank.api.llmApiKey
+            llmBaseURL = bank.api.llmBaseURL
+            llmModel = bank.api.llmModel
             serverURL = bank.api.baseURLString
             Task { await bank.syncBackendHealthAndData() }
+        }
+    }
+
+    private var llmConfigSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Group {
+                    if showKeyPlain {
+                        TextField("Вставьте API-ключ", text: $llmApiKey)
+                    } else {
+                        SecureField("Вставьте API-ключ", text: $llmApiKey)
+                    }
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.subheadline.monospaced())
+
+                Button {
+                    showKeyPlain.toggle()
+                } label: {
+                    Image(systemName: showKeyPlain ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("https://xerosharc.site/v1", text: $llmBaseURL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.footnote.monospaced())
+
+            TextField("claude-sonnet-4-6", text: $llmModel)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.footnote.monospaced())
+
+            Button {
+                saveAndVerifyLlm()
+            } label: {
+                HStack {
+                    Label("Сохранить ключ и проверить модель", systemImage: "sparkles")
+                        .fontWeight(.semibold)
+                    if testingLlm {
+                        Spacer()
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(testingLlm)
+
+            if let llmTestResult {
+                Text(llmTestResult)
+                    .font(.caption)
+                    .foregroundStyle(llmTestOk ? Color.green : Color.red)
+            }
+        } header: {
+            Text("API нейросети (OpenAI / Claude)")
+        } footer: {
+            Text("Ключ сохраняется локально на iPhone (и передаётся на FastAPI-сервер, если он подключён). С этим ключом claude-sonnet-4-6 работает сразу даже без запущенного ноутбука!")
+        }
+    }
+
+    private func saveAndVerifyLlm() {
+        bank.api.llmApiKey = llmApiKey
+        bank.api.llmBaseURL = llmBaseURL
+        bank.api.llmModel = llmModel
+        llmTestResult = nil
+        testingLlm = true
+
+        Task {
+            if bank.isBackendConnected {
+                _ = try? await bank.api.pushLlmConfigToBackend()
+            }
+            do {
+                let answer = try await bank.api.directLlmCompletion(
+                    messages: [
+                        ["role": "system", "content": "Отвечай кратко на русском."],
+                        ["role": "user", "content": "Напиши: Готов к работе"],
+                    ],
+                    temperature: 0.1,
+                    timeout: 18.0
+                )
+                await MainActor.run {
+                    llmTestOk = true
+                    llmTestResult = "✓ \(bank.api.llmModel) подключена: «\(answer.prefix(80))»"
+                    testingLlm = false
+                }
+                await bank.syncBackendHealthAndData()
+            } catch {
+                await MainActor.run {
+                    llmTestOk = false
+                    llmTestResult = "Ошибка подключения: \(error.localizedDescription)"
+                    testingLlm = false
+                }
+            }
         }
     }
 
@@ -25,12 +133,12 @@ struct JuryPanelView: View {
         Section {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(bank.isBackendConnected ? Color.green : Color.orange)
+                    .fill(bank.isBackendConnected ? Color.green : (bank.api.hasDirectLlmKey ? Color.blue : Color.orange))
                     .frame(width: 10, height: 10)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(bank.backendStatusText)
+                    Text(bank.isBackendConnected ? bank.backendStatusText : (bank.api.hasDirectLlmKey ? "Прямой режим iPhone → \(bank.api.llmModel)" : bank.backendStatusText))
                         .font(.subheadline.weight(.semibold))
-                    Text("\(bank.ollamaStatusText) · Whisper: \(bank.whisperReady ? "готов" : "резерв iOS Speech")")
+                    Text("\(bank.ollamaStatusText) · Голос: \(bank.whisperReady ? "Whisper" : "iOS Speech")")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -47,11 +155,14 @@ struct JuryPanelView: View {
                 checkingServer = true
                 Task {
                     await bank.syncBackendHealthAndData()
+                    if bank.isBackendConnected && bank.api.hasDirectLlmKey {
+                        _ = try? await bank.api.pushLlmConfigToBackend()
+                    }
                     checkingServer = false
                 }
             } label: {
                 HStack {
-                    Label("Сохранить и проверить связь", systemImage: "antenna.radiowaves.left.and.right")
+                    Label("Подключить FastAPI сервер ноутбука", systemImage: "antenna.radiowaves.left.and.right")
                     if checkingServer {
                         Spacer()
                         ProgressView()
@@ -59,9 +170,7 @@ struct JuryPanelView: View {
                 }
             }
         } header: {
-            Text("Сервер ноутбука (RTX 5060 / FastAPI)")
-        } footer: {
-            Text("Впишите IP ноутбука с запущенным run_server.py. Если ноутбук не подключён — все 10 клиентов, SMS-коды и аудит работают автономно на iPhone.")
+            Text("Сервер ноутбука (опционально по Wi-Fi)")
         }
     }
 

@@ -1,18 +1,24 @@
-# ChaCha Backend (FastAPI + Qwen/Ollama + Whisper + Mock СДБО API)
+# ChaCha Backend (FastAPI + Claude Sonnet 4.6 / Ollama + Whisper + Mock СДБО API)
 
-## Запуск на ноутбуке с RTX 5060 (8 ГБ VRAM) + Ryzen 7 260
+## 1. Куда вставить API-ключ (`https://xerosharc.site/v1`)
 
-### 1. Локальная модель Ollama (защищённый контур без облака)
-```bash
-# Windows PowerShell: $env:OLLAMA_NO_CLOUD="1"; ollama serve
-# Linux / macOS:
-OLLAMA_NO_CLOUD=1 ollama serve
+Открой файл **`backend/.env`** (или на новом ноутбуке скопируй `cp .env.example .env`) и вставь свой ключ в первую строку:
 
-# В соседнем окне скачайте модель (~5 ГБ, полностью помещается в 8 ГБ VRAM):
-ollama pull qwen3:8b
+```env
+CHACHA_LLM_API_KEY=твой_реальный_ключ_здесь
+CHACHA_LLM_BASE_URL=https://xerosharc.site/v1
+CHACHA_LLM_MODEL=claude-sonnet-4-6
+CHACHA_LLM_TEMPERATURE=0.2
 ```
 
-### 2. Сервер FastAPI + Whisper
+> `backend/.env` уже добавлен в `.gitignore`, поэтому секретный ключ **не попадёт** в публичный репозиторий на GitHub!
+>
+> **Альтернатива прямо на iPhone (даже без ноутбука):** в приложении нажми кнопку с ползунками `🛠` справа сверху → вставь ключ в раздел **«API нейросети (OpenAI / Claude)»** → нажми **«Сохранить ключ и проверить модель»**.
+
+---
+
+## 2. Запуск сервера FastAPI + Whisper
+
 ```bash
 cd backend
 python -m venv .venv
@@ -20,12 +26,10 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 
-# Whisper по умолчанию использует модель small (int8 на CPU Ryzen 7 260),
-# чтобы оставить всю VRAM видеокарты под Qwen3:8b.
 python run_server.py --host 0.0.0.0 --port 8000
 ```
 
-Сервер выведет свой локальный IP вида `http://192.168.x.x:8000` — впишите его в iOS-приложении (`Инфо → Пульт жюри → Адрес сервера`).
+Сервер выведет свой локальный IP вида `http://192.168.x.x:8000` — при необходимости впиши его в iOS-приложении (`Пульт жюри → Сервер ноутбука`).
 
 ### 3. Запуск автотестов всех сценариев ТЗ
 ```bash

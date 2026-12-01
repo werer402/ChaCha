@@ -20,6 +20,7 @@ from .schemas import (
     AuditEntry,
     DocumentStatus,
     FaultConfig,
+    LlmConfigUpdateRequest,
     RequestSmsResponse,
 )
 from .speech import SpeechTranscriber
@@ -201,5 +202,38 @@ def create_agent_and_demo_router(
             audit.clear()
         audit.log("DEMO_RESET", "Состояние счетов, документов и сбоев сброшено к эталонному набору Хакатона")
         return {"status": "ok", "clients": len(store.clients), "accounts": len(store.accounts)}
+
+    @router.get("/api/demo/llm-config")
+    def get_llm_config() -> dict[str, Any]:
+        return orchestrator.llm_config.public_summary()
+
+    @router.post("/api/demo/llm-config")
+    def update_llm_config(body: LlmConfigUpdateRequest) -> dict[str, Any]:
+        summary = orchestrator.llm_config.update(
+            api_key=body.apiKey,
+            base_url=body.baseUrl,
+            model=body.model,
+            temperature=body.temperature,
+            persist_to_env=body.persistToEnv,
+        )
+        audit.log(
+            "LLM_CONFIG_UPDATED",
+            f"Обновлена конфигурация LLM: model={summary['model']}, baseUrl={summary['baseUrl']}, key={summary['maskedKey']}",
+            details={k: v for k, v in summary.items() if k != "envPath"},
+        )
+        return summary
+
+    @router.post("/api/demo/llm-config/test")
+    async def test_llm_config() -> dict[str, Any]:
+        try:
+            res = await orchestrator.llm_config.test_connection()
+            audit.log(
+                "LLM_CONNECTION_VERIFIED",
+                f"Успешная проверка LLM {res['model']} ({res['baseUrl']}): «{res['sampleReply']}»",
+                details=res,
+            )
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return router

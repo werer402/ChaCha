@@ -204,7 +204,7 @@ func (d *Desktop) accounts() fyne.CanvasObject {
 			d.form("Название счёта", "Сохранить", []*widget.FormItem{widget.NewFormItem("Название", entry)}, func() error {
 				_, err := d.act(Action{Op: "rename_account", Account: a.ID, Name: entry.Text})
 				return err
-			})
+			}, nil)
 		})))
 	}
 	return content

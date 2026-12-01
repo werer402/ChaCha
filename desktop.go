@@ -84,7 +84,7 @@ func (d *Desktop) content() fyne.CanvasObject {
 	org := widget.NewSelect(names, nil)
 	org.SetSelected(d.org().Name)
 	org.OnChanged = d.selectOrganization
-	header := container.NewBorder(nil, nil, title("ChaCha · Бизнес-банк"), container.NewHBox(widget.NewLabel("Организация"), org), nil)
+	header := container.NewBorder(nil, nil, title("ChaCha · Бизнес-банк"), container.NewHBox(widget.NewLabel("Организация"), container.NewGridWrap(fyne.NewSize(175, 36), org)), nil)
 	bar := container.NewBorder(nil, nil, d.status, widget.NewButtonWithIcon("Настройки", theme.SettingsIcon(), d.editSettings), nil)
 	left := container.NewVBox()
 	for _, name := range pages {

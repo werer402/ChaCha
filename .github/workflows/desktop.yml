@@ -25,7 +25,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc libgl1-mesa-dev xorg-dev xvfb
       - name: Test and build
         run: |
-          go test ./...
+          go test -tags ci ./...
           mkdir -p dist/linux-demo
           go build -trimpath -ldflags "-s -w" -o dist/linux-demo/ChaCha .
           dist/linux-demo/ChaCha -self-test

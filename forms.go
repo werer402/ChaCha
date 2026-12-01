@@ -26,7 +26,7 @@ func (d *Desktop) show(name string, content fyne.CanvasObject) {
 }
 
 // form keeps the fields visible when validation fails.
-func (d *Desktop) form(name, submit string, fields []*widget.FormItem, apply func() error) {
+func (d *Desktop) form(name, submit string, fields []*widget.FormItem, apply func() error, next func()) {
 	failure := wrapped("")
 	var box dialog.Dialog
 	form := widget.NewForm(fields...)
@@ -37,6 +37,9 @@ func (d *Desktop) form(name, submit string, fields []*widget.FormItem, apply fun
 			return
 		}
 		box.Hide()
+		if next != nil {
+			next()
+		}
 	}
 	box = dialog.NewCustom(name, "Отмена", container.NewVBox(form, failure), d.win)
 	box.Resize(fyne.NewSize(570, form.MinSize().Height+140))
@@ -92,6 +95,7 @@ func (d *Desktop) transfer(toCard bool, cardID string) {
 	if !toCard {
 		fields = append(fields, widget.NewFormItem("Назначение", purpose))
 	}
+	var prepared Document
 	d.form(name, "Подготовить черновик", fields, func() error {
 		value, err := moneyText(amount.Text)
 		if err != nil {
@@ -101,9 +105,9 @@ func (d *Desktop) transfer(toCard bool, cardID string) {
 		if err != nil {
 			return err
 		}
-		fyne.Do(func() { d.openDraft(org.ID, *result.Draft) })
+		prepared = *result.Draft
 		return nil
-	})
+	}, func() { d.openDraft(org.ID, prepared) })
 }
 
 func (d *Desktop) docText(doc Document) string {
@@ -133,7 +137,7 @@ func (d *Desktop) openDraft(org string, original Document) {
 		doc = *saved
 	}
 	var box *dialog.CustomDialog
-	open := func(next func()) { box.Hide(); fyne.Do(next) }
+	open := func(next func()) { box.Hide(); next() }
 	items := []fyne.CanvasObject{wrapped(d.docText(doc))}
 	if doc.Status == draft {
 		items = append(items, container.NewHBox(widget.NewButton("Изменить", func() { open(func() { d.editDraft(doc) }) }),
@@ -218,7 +222,7 @@ func (d *Desktop) confirmDraft(doc Document) {
 		done = true
 		box.Hide()
 		d.message("ChaCha", out.Text)
-		fyne.Do(func() { d.openDraft(origin, *out.Draft) })
+		d.openDraft(origin, *out.Draft)
 	})
 	submit.Importance = widget.HighImportance
 	items = append(items, submit, failure)
@@ -245,6 +249,7 @@ func (d *Desktop) editDraft(doc Document) {
 	if doc.Type != "Перевод на карту" {
 		fields = append(fields, widget.NewFormItem("Назначение", purpose))
 	}
+	var updated Document
 	d.form("Изменить черновик", "Сохранить", fields, func() error {
 		value := doc.Amount
 		if value > 0 {
@@ -261,9 +266,9 @@ func (d *Desktop) editDraft(doc Document) {
 		if err != nil {
 			return err
 		}
-		fyne.Do(func() { d.openDraft(origin, *result.Draft) })
+		updated = *result.Draft
 		return nil
-	})
+	}, func() { d.openDraft(origin, updated) })
 }
 
 func (d *Desktop) exportDocument(doc Document) {
@@ -291,7 +296,7 @@ func (d *Desktop) editCard(card Card) {
 		}
 		_, err = d.act(Action{Op: "card_limit", Target: card.ID, Amount: value})
 		return err
-	})
+	}, nil)
 }
 
 func (d *Desktop) editSettings() {
@@ -329,5 +334,5 @@ func (d *Desktop) editSettings() {
 		d.status.SetText("Настройки сохранены")
 		d.render()
 		return nil
-	})
+	}, nil)
 }

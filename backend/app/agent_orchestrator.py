@@ -379,9 +379,10 @@ class AgentOrchestrator:
         repeat_request = bool(re.search(r"^(?:повтори(?:те)?|продублируй(?:те)?|такой\s+же\s+плат[её]ж)", lower))
         payment_request = bool(PAYMENT_QUERY.search(text))
         if payment_request and not lower.startswith("не ") and ctx.pending_draft:
-            self.asgi_app.state.bank_store.revoke_sms(ctx.pending_draft.documentId)
+            cancelled = self.asgi_app.state.bank_store.cancel_draft(client_id, ctx.pending_draft.documentId)
             ctx.pending_draft = None
-            progress("Снял предыдущее подтверждение. Готовлю новый запрос.")
+            if cancelled:
+                progress("Отозвал предыдущий черновик. Проверяю новый запрос.")
         if payment_request:
             ctx.awaiting_slot = None
             ctx.partial_amount = None
@@ -402,7 +403,9 @@ class AgentOrchestrator:
             if re.match(r"^(нет|отмен\w*|не\s+(?:надо|переводи|переведи|перешли|оплачивай|отправляй)|стоп|останов\w*)\b", lower):
                 doc_id = ctx.pending_draft.documentId
                 cp_name = ctx.pending_draft.counterpartyName
-                self.asgi_app.state.bank_store.revoke_sms(doc_id)
+                if not self.asgi_app.state.bank_store.cancel_draft(client_id, doc_id):
+                    return AgentChatResponse(sessionId=session_id, clientId=client_id, trace=trace,
+                        reply="Состояние платежа уже изменилось. Проверьте его статус в «Документах».")
                 ctx.pending_draft.status = "cancelled"
                 ctx.pending_draft = None
                 ctx.awaiting_slot = None
@@ -1281,30 +1284,6 @@ class AgentOrchestrator:
         )
         if patch_code != 200:
             return self._handle_api_error(ctx, trace, "заполнения реквизитов черновика", patch_code, patch_body)
-        if patch_code >= 400:
-            msg = patch_body.get("message", "Ошибка валидации реквизитов")
-            trace.gaps.append(f"Банк отклонил реквизиты черновика ({patch_code}): {msg}")
-            return AgentChatResponse(
-                sessionId=ctx.session_id,
-                clientId=ctx.client_id,
-                reply=f"Банковский контроль отклонил реквизиты черновика: **{msg}**.",
-                steps=[c.summary for c in trace.apiCalls],
-                trace=trace,
-                tag="Ошибка реквизитов",
-                tagStyle="warning",
-            )
-
-        insufficient_warning = ""
-        if avail_dec < req_dec:
-            shortage = req_dec - avail_dec
-            insufficient_warning = (
-                f"\n\n⚠️ **Внимание:** на счёте доступно только **{_fmt_money(avail_dec)}** "
-                f"(не хватает **{_fmt_money(shortage)}**). При попытке подписания АБС отклонит документ до пополнения счёта."
-            )
-            trace.gaps.append(
-                f"На счёте {customer_account} недостаточно средств ({avail_dec:.2f} BYN < {req_dec:.2f} BYN)."
-            )
-
         draft_card = AgentDraftCard(
             documentId=doc_id,
             clientId=ctx.client_id,
@@ -1320,7 +1299,7 @@ class AgentOrchestrator:
             status="waiting",
         )
         if ctx.pending_draft and ctx.pending_draft.documentId != draft_card.documentId:
-            self.asgi_app.state.bank_store.revoke_sms(ctx.pending_draft.documentId)
+            self.asgi_app.state.bank_store.cancel_draft(ctx.client_id, ctx.pending_draft.documentId)
         ctx.pending_draft = draft_card
 
         trace.facts.append(
@@ -1339,7 +1318,7 @@ class AgentOrchestrator:
             clientId=ctx.client_id,
             reply=(
                 f"Черновик платежа **#{doc_id}** подготовлен. Проверьте реквизиты и подтвердите отправку по SMS:"
-                f"{insufficient_warning}"
+                f""
             ),
             steps=[
                 "GET /balance",

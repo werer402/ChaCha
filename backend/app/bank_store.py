@@ -449,6 +449,15 @@ class BankStore:
             if issued is None or self.otp_codes.get(document_id) is issued:
                 self.otp_codes.pop(document_id, None)
 
+    def cancel_draft(self, client_id: int, document_id: int) -> bool:
+        with self._lock:
+            doc = next((item for item in self.documents.get(client_id, []) if item["id"] == document_id), None)
+            if not doc or doc["status"]["id"] not in (17001, 17010):
+                return False
+            self.otp_codes.pop(document_id, None)
+            doc["status"] = {"id": 17060, "name": "Отменён", "businessDescription": "Черновик отозван клиентом."}
+            return True
+
     def save_template_draft(self, client_id: int, session_id: str, draft: TemplateDraft) -> TemplateDraft:
         with self._lock:
             key = (client_id, session_id, draft.templateId)

@@ -123,6 +123,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIsNone(result["draft"], query)
                 self.assertIn("не найден", result["reply"])
             self.assertEqual(client.post("/api/agent/confirm-sms", json={**params, "smsCode": code}).status_code, 409)
+            workspace = client.get("/api/agent/workspace", params={"sessionId": "workflow", "clientId": CLIENT}).json()
+            old_document = next(item for item in workspace["documents"] if item["id"] == old["documentId"])
+            self.assertEqual(old_document["status"], "Отменён")
 
     def test_fill_slots_and_reject_ambiguous_payments(self):
         with self.start() as client:

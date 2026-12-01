@@ -206,7 +206,8 @@ def create_agent_and_demo_router(
     @router.post("/api/agent/cancel")
     async def agent_cancel_draft(body: AgentCancelRequest) -> dict[str, Any]:
         ctx = require_pending(body, ("waiting", "sms_sent"))
-        store.revoke_sms(body.documentId)
+        if not store.cancel_draft(body.clientId, body.documentId):
+            raise HTTPException(status_code=409, detail="Статус изменился. Проверьте документ в списке.")
         ctx.pending_draft.status = "cancelled"
         ctx.pending_draft = None
 

@@ -92,9 +92,26 @@ func (d *Desktop) content() fyne.CanvasObject {
 			d.prompt.SetText("Заполни данные в шаблонных документах")
 		}))
 
+	demoQuick := container.NewGridWithColumns(3,
+		widget.NewButton("Найти платёж", func() {
+			if d.server != nil {
+				d.prompt.SetText("Найди последний платёж ООО Альфа")
+				return
+			}
+			d.prompt.SetText("Найди последний платёж ПакПром")
+		}),
+		widget.NewButton("Прогноз", func() { d.prompt.SetText("Хватит ли денег до конца месяца?") }),
+		widget.NewButton("Почему?", func() {
+			if d.server != nil {
+				d.prompt.SetText("Почему ты так решил?")
+				return
+			}
+			d.message("ChaCha", "Разбор по вызовам API доступен при подключении сервера. В локальных ответах источник приводится сразу.")
+		}))
+
 	assistant := tile(surface, 17, container.NewBorder(
 		container.NewVBox(display("Ассистент", 23, ink), d.mode, widget.NewSeparator()),
-		container.NewVBox(quick, d.prompt, container.NewHBox(d.mic, layout.NewSpacer(), d.send)),
+		container.NewVBox(demoQuick, quick, d.prompt, container.NewHBox(d.mic, layout.NewSpacer(), d.send)),
 		nil, nil, d.scroll))
 	split := container.NewHSplit(d.root, assistant)
 	split.Offset = 0.57

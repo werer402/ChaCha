@@ -334,6 +334,13 @@ func (d *Desktop) help() fyne.CanvasObject {
 	if len(log.Objects) == 0 {
 		log.Add(wrapped("Подтверждения и отправка появятся здесь."))
 	}
+	if d.server != nil {
+		return container.NewVBox(
+			panel("Демо для жюри", "Все действия в симуляторе",
+				primary("Журнал серверного агента", d.showAgentAudit),
+				widget.NewButton("Настроить сбой API 500", d.showFaultControls)),
+			panel("Журнал локального банка", "", log))
+	}
 	return container.NewVBox(panel("Помощь", "",
 		wrapped("Рабочий график приёма для примера: понедельник–пятница, 09:00–17:00."),
 		wrapped("Карта подтверждается тестовым SMS-кодом. Поручение и заявка — имитацией ЭЦП.")),

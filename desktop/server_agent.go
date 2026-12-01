@@ -31,10 +31,18 @@ type serverTemplate struct {
 	Fields []struct{ Label, Value string }
 }
 
+type serverTrace struct {
+	Intent, Engine, DecisionReason string
+	Facts, Assumptions, Gaps       []string
+	APICalls                       []struct{ Summary, RequestID string }
+}
+
 type serverResult struct {
-	Reply          string
-	Draft          *serverDraft
-	TemplateDrafts []serverTemplate
+	Reply, Tag, TagStyle, Footnote, RepeatPrompt string
+	Steps                                        []string
+	Trace                                        serverTrace
+	Draft                                        *serverDraft
+	TemplateDrafts                               []serverTemplate
 }
 
 type serverAgent struct {

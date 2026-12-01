@@ -1,9 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,20 +26,8 @@ type remoteWorkspace struct {
 
 func (a *serverAgent) workspace() (remoteWorkspace, error) {
 	args := url.Values{"sessionId": {a.sessionID}, "clientId": {strconv.Itoa(a.clientID)}}
-	req, err := http.NewRequestWithContext(a.ctx, http.MethodGet, a.base+"/api/agent/workspace?"+args.Encode(), nil)
 	var workspace remoteWorkspace
-	if err != nil {
-		return workspace, err
-	}
-	resp, err := a.http.Do(req)
-	if err != nil {
-		return workspace, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return workspace, fmt.Errorf("данные недоступны (HTTP %d). Проверьте адрес и версию сервера ChaCha", resp.StatusCode)
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&workspace)
+	err := a.jsonEndpoint(http.MethodGet, "/api/agent/workspace?"+args.Encode(), nil, &workspace)
 	return workspace, err
 }
 
@@ -113,6 +99,15 @@ func (d *Desktop) sendRemote(query string) {
 				return
 			}
 			var actions []fyne.CanvasObject
+			if reply.RepeatPrompt != "" {
+				actions = append(actions, primary("Подготовить повтор", func() {
+					d.prompt.SetText(reply.RepeatPrompt)
+					d.win.Canvas().Focus(d.prompt)
+				}))
+			}
+			if reply.Trace.Intent != "" {
+				actions = append(actions, widget.NewButton("Разбор ответа", func() { d.showReport(reply) }))
+			}
 			show := func() {}
 			if reply.Draft != nil {
 				show = func() {
@@ -135,7 +130,11 @@ func (d *Desktop) sendRemote(query string) {
 				action := func() { server.showTemplates(reply.TemplateDrafts) }
 				actions = append(actions, primary("Открыть заполненные шаблоны", action))
 			}
-			d.message("ChaCha", readable(reply.Reply), actions...)
+			heading := "ChaCha"
+			if reply.Tag != "" {
+				heading = reply.Tag
+			}
+			d.message(heading, readable(reply.Reply), actions...)
 			d.refreshServerWorkspace()
 			show()
 		})
@@ -157,10 +156,25 @@ func (d *Desktop) serverPanel() fyne.CanvasObject {
 		switch d.page {
 		case "Обзор", "Счета":
 			var accounts []string
+			var total int64
 			for _, account := range d.remote.Accounts {
 				accounts = append(accounts, account.AccountNumber)
-				body.Add(tile(navy, 12, container.NewVBox(display(account.Balance+" BYN", 24, surface),
-					display(account.AccountNumber, 13, tint))))
+				if amount, err := balanceCents(account.Balance); err == nil {
+					total += amount
+				}
+			}
+			if d.page == "Обзор" && len(accounts) > 0 {
+				body.Add(tile(navy, 16, container.NewVBox(
+					display("Доступно на счетах", 15, tint), display(money(total), 34, surface))))
+				body.Add(container.NewGridWithColumns(2,
+					widget.NewButton(fmt.Sprintf("Счета · %d", len(accounts)), func() { d.navigate("Счета") }),
+					widget.NewButton("Последние документы", func() { d.navigate("Документы") })))
+			}
+			if d.page == "Счета" {
+				for _, account := range d.remote.Accounts {
+					body.Add(tile(navy, 12, container.NewVBox(display(account.Balance+" BYN", 24, surface),
+						display(account.AccountNumber, 13, tint))))
+				}
 			}
 			if len(accounts) > 0 {
 				selectAccount := widget.NewSelect(accounts, nil)
@@ -185,13 +199,33 @@ func (d *Desktop) serverPanel() fyne.CanvasObject {
 					d.server.showTemplates([]serverTemplate{item})
 				}))
 			}
-			for _, doc := range d.remote.Documents {
-				summary := wrapped(fmt.Sprintf("#%d · %s · %s · %s BYN", doc.ID, doc.Date, doc.Status, doc.Amount))
-				body.Add(container.NewBorder(nil, nil, nil, widget.NewButton("Подробнее", func() {
-					d.show(doc.Name, container.NewVBox(summary, wrapped(doc.Purpose)))
-				}), title(doc.Name)))
-				body.Add(summary)
+			filter := widget.NewEntry()
+			filter.SetPlaceHolder("Поиск по номеру, получателю, статусу или назначению")
+			results := container.NewVBox()
+			populate := func(query string) {
+				results.RemoveAll()
+				for _, doc := range d.remote.Documents {
+					haystack := fmt.Sprintf("%d %s %s %s %s", doc.ID, doc.Name, doc.Status, doc.Purpose, doc.Date)
+					if !strings.Contains(strings.ToLower(haystack), strings.ToLower(strings.TrimSpace(query))) {
+						continue
+					}
+					summary := fmt.Sprintf("#%d · %s · %s", doc.ID, doc.Date, doc.Status)
+					if doc.Amount != "" {
+						summary += " · " + doc.Amount + " BYN"
+					}
+					details := container.NewVBox(title(doc.Name), wrapped(summary))
+					results.Add(tile(background, 10, container.NewBorder(nil, nil, nil, widget.NewButton("Подробнее", func() {
+						d.show(doc.Name, container.NewVBox(wrapped(summary), wrapped(doc.Purpose)))
+					}), details)))
+				}
+				if len(results.Objects) == 0 {
+					results.Add(wrapped("Документы по этому запросу не найдены."))
+				}
 			}
+			filter.OnChanged = populate
+			populate("")
+			body.Add(filter)
+			body.Add(results)
 		case "Контрагенты":
 			for _, p := range d.remote.Counterparties {
 				body.Add(container.NewBorder(nil, nil, nil, widget.NewButton("Реквизиты", func() {
@@ -202,6 +236,14 @@ func (d *Desktop) serverPanel() fyne.CanvasObject {
 	}
 	body.Add(widget.NewButton("Обновить данные сервера", d.refreshServerWorkspace))
 	return panel("Данные ассистента", "Серверный банковский симулятор", body)
+}
+
+func balanceCents(value string) (int64, error) {
+	before, after, ok := strings.Cut(value, ".")
+	if !ok || len(after) != 2 {
+		return 0, fmt.Errorf("неверный формат остатка")
+	}
+	return strconv.ParseInt(before+after, 10, 64)
 }
 
 func replyTemplates(items map[string]serverTemplate) []serverTemplate {

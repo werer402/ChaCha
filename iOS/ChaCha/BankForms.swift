@@ -99,12 +99,14 @@ struct PaymentForm: View {
     private var sources: [Account] { bank.accounts.filter { $0.currency == kind.currency } }
     private var recipients: [Recipient] {
         switch kind {
-        case .transfer: sources.filter { $0.id != account }.map { Recipient(name: $0.name, id: $0.id, unp: nil) }
-        case .domestic, .instant: Recipient.directory
-        case .erip: [Recipient(name: "Демо-госпошлина", id: "DEMO-ERIP", unp: nil)]
-        case .salary, .card: [Recipient(name: "Получатель 01", id: "DEMO-RECIPIENT-01", unp: nil)]
-        case .domesticFX: [Recipient(name: "Орбита Демо", id: "DEMO-USD-103", unp: nil)]
-        case .abroad: [Recipient(name: "Спутник Демо", id: "DEMO-RUB-104", unp: nil)]
+        case .transfer: return sources.filter { $0.id != account }.map { Recipient(name: "\($0.name) · \($0.id.suffix(4))", id: $0.id, unp: nil) }
+        case .domestic, .instant:
+            let real = bank.counterparties.map { Recipient(name: "\($0.name) · \($0.account.suffix(4))", id: $0.account, unp: $0.unp) }
+            return real.isEmpty ? Recipient.directory : real
+        case .erip: return [Recipient(name: "Демо-госпошлина", id: "BY02BPSB30121962750139330000", unp: nil)]
+        case .salary, .card: return [Recipient(name: "Получатель 01", id: "BY02BPSB30121962750139330000", unp: nil)]
+        case .domesticFX: return [Recipient(name: "Орбита Демо", id: "DEMO-USD-103", unp: nil)]
+        case .abroad: return [Recipient(name: "Спутник Демо", id: "DEMO-RUB-104", unp: nil)]
         }
     }
 
@@ -258,4 +260,11 @@ struct ReviewView: View {
             if result == nil { ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } } }
         }
     }
+}
+
+#Preview("Платежи") {
+    NavigationStack {
+        PaymentsView(bank: Bank())
+    }
+    .tint(Theme.accent)
 }

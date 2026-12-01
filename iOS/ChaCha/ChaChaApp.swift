@@ -10,19 +10,40 @@ enum Page: Hashable {
     case home, documents, create, products, info
 }
 
-@main struct ChaChaApp: App {
-    @State private var bank = Bank()
-    @State private var page: Page = .home
-    @State private var pendingOnly = false
+enum HomeMode: String, CaseIterable, Identifiable {
+    case overview = "Главная"
+    case chat = "Чат"
+    var id: String { rawValue }
+}
 
+@main struct ChaChaApp: App {
     var body: some Scene {
         WindowGroup {
+            RootView()
+        }
+    }
+}
+
+struct RootView: View {
+    @State private var bank = Bank()
+    @State private var chatStore = AgentChatStore()
+    @State private var page: Page = .home
+    @State private var pendingOnly = false
+    @State private var historyPresented = false
+
+    var body: some View {
+        ZStack {
             TabView(selection: $page) {
                 NavigationStack {
-                    HomeView(bank: bank, showPending: {
-                        pendingOnly = true
-                        page = .documents
-                    })
+                    HomeHubView(
+                        bank: bank,
+                        chatStore: chatStore,
+                        historyPresented: $historyPresented,
+                        showPending: {
+                            pendingOnly = true
+                            page = .documents
+                        }
+                    )
                 }
                 .tabItem { Label("Главная", systemImage: "house") }.tag(Page.home)
 
@@ -39,12 +60,150 @@ enum Page: Hashable {
                     .tabItem { Label("Инфо", systemImage: "info.circle") }.tag(Page.info)
             }
             .tint(Theme.accent)
+
+            ChatHistoryDrawer(
+                clientTitle: bank.activeClient.shortTitle,
+                clientId: bank.selectedClientId,
+                store: chatStore,
+                isPresented: $historyPresented
+            )
         }
+        .task {
+            await bank.syncBackendHealthAndData()
+        }
+        .onChange(of: bank.selectedClientId) { _, _ in
+            chatStore.startNewChat()
+        }
+    }
+}
+
+struct HomeHubView: View {
+    @Bindable var bank: Bank
+    @Bindable var chatStore: AgentChatStore
+    @Binding var historyPresented: Bool
+    let showPending: () -> Void
+
+    @State private var mode: HomeMode = .overview
+    @State private var showJurySheet = false
+    @Namespace private var switchAnimation
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                topSwitcher
+                Button {
+                    showJurySheet = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(bank.faults.anyEnabled ? .red : Theme.navy)
+                            .frame(width: 38, height: 38)
+                            .background(Color(.systemBackground), in: Circle())
+                            .overlay(Circle().stroke(Color(.separator).opacity(0.35), lineWidth: 0.8))
+
+                        if bank.faults.anyEnabled {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 9, height: 9)
+                                .offset(x: 1, y: -1)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Пульт жюри и аудит-лог")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+            .background(Color(.systemGroupedBackground))
+
+            if mode == .overview {
+                HomeView(bank: bank, openChat: {
+                    chatStore.startNewChat()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                        mode = .chat
+                    }
+                }, showPending: showPending)
+            } else {
+                AgentChatView(
+                    bank: bank,
+                    store: chatStore,
+                    openHistory: {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            historyPresented = true
+                        }
+                    },
+                    openHome: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            mode = .overview
+                        }
+                    }
+                )
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showJurySheet) {
+            NavigationStack {
+                JuryPanelView(bank: bank)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Готово") { showJurySheet = false }
+                        }
+                    }
+            }
+        }
+    }
+
+    private var topSwitcher: some View {
+        HStack(spacing: 0) {
+            switcherButton(for: .overview, icon: nil)
+            switcherButton(for: .chat, icon: "sparkles")
+        }
+        .padding(4)
+        .background(Color(.systemFill).opacity(0.65), in: Capsule())
+    }
+
+    private func switcherButton(for target: HomeMode, icon: String?) -> some View {
+        let selected = mode == target
+        return Button {
+            guard mode != target else { return }
+            if target == .chat {
+                chatStore.startNewChat()
+            }
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                mode = target
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(selected ? Theme.accent : .secondary)
+                }
+                Text(target.rawValue)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(selected ? .primary : .secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background {
+                if selected {
+                    Capsule()
+                        .fill(Color(.systemBackground))
+                        .shadow(color: .black.opacity(0.09), radius: 5, y: 2)
+                        .matchedGeometryEffect(id: "home-mode-pill", in: switchAnimation)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 
 struct HomeView: View {
     @Bindable var bank: Bank
+    var openChat: () -> Void = {}
     let showPending: () -> Void
     @State private var direction: Direction = .all
     @State private var filters = Filters()
@@ -58,80 +217,130 @@ struct HomeView: View {
     var body: some View {
         List {
             Section {
-                accountCard
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                if let account = bank.activeAccount {
+                    accountCard(account)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                } else {
+                    noAccountsCard
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
 
                 Button(action: showPending) {
                     Label("На подпись · \(bank.entries.filter { $0.status == .pending }.count)", systemImage: "signature")
                 }
                 Button { sheet = .inbox } label: { Label("Переписка", systemImage: "envelope") }
             } header: {
-                Label("Студия Демо", systemImage: "building.2")
-                    .accessibilityLabel("Демо-организация Студия Демо")
-            }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Главная")
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(.primary)
+                        .textCase(nil)
 
-            Section {
-                Picker("Операции", selection: $direction) {
-                    ForEach(Direction.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .listRowSeparator(.hidden)
-                let items = bank.operations(account: bank.activeAccount.id, direction: direction, filters: filters)
-                if items.isEmpty {
-                    EmptyRows(title: "Операции не найдены") {
-                        filters = Filters()
-                        direction = .all
+                    Menu {
+                        ForEach(bank.clients) { client in
+                            Button {
+                                bank.selectedClientId = client.id
+                            } label: {
+                                Text("\(client.shortTitle) — \(client.juryScenarioHint)")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "building.2")
+                            Text(bank.activeClient.shortTitle)
+                                .fontWeight(.semibold)
+                            Text("· УНП \(bank.activeClient.unp)")
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
                     }
                 }
-                ForEach(items) { entry in
-                    NavigationLink { DocumentView(bank: bank, id: entry.id) } label: { EntryRow(entry: entry) }
-                }
-            } header: {
-                HStack {
-                    Text("Операции по счёту")
-                    Spacer()
-                    Button("Фильтры", systemImage: "line.3.horizontal.decrease") { sheet = .filters }
-                        .labelStyle(.iconOnly)
-                        .accessibilityLabel("Фильтры операций")
+            }
+
+            if let account = bank.activeAccount {
+                Section {
+                    Picker("Операции", selection: $direction) {
+                        ForEach(Direction.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowSeparator(.hidden)
+
+                    let items = bank.operations(account: account.id, direction: direction, filters: filters)
+                    if items.isEmpty {
+                        EmptyRows(title: "Операции не найдены") {
+                            filters = Filters()
+                            direction = .all
+                        }
+                    }
+                    ForEach(items) { entry in
+                        NavigationLink { DocumentView(bank: bank, id: entry.id) } label: { EntryRow(entry: entry) }
+                    }
+                } header: {
+                    HStack {
+                        Text("Операции по счёту")
+                        Spacer()
+                        Button("Фильтры", systemImage: "line.3.horizontal.decrease") { sheet = .filters }
+                            .labelStyle(.iconOnly)
+                            .accessibilityLabel("Фильтры операций")
+                    }
                 }
             }
         }
-        .navigationTitle("Главная")
+        .refreshable {
+            await bank.syncBackendHealthAndData()
+        }
         .sheet(item: $sheet) { item in
             NavigationStack {
                 switch item {
                 case .filters: FiltersView(filters: $filters)
-                case .account: AccountDetails(account: bank.activeAccount)
-                case .statement: StatementView(bank: bank, account: bank.activeAccount)
+                case .account:
+                    if let acc = bank.activeAccount {
+                        AccountDetails(clientName: bank.activeClient.name, unp: bank.activeClient.unp, account: acc)
+                    }
+                case .statement:
+                    if let acc = bank.activeAccount {
+                        StatementView(bank: bank, account: acc)
+                    }
                 case .inbox: InboxView(bank: bank)
                 }
             }
         }
     }
 
-    private var accountCard: some View {
+    private func accountCard(_ account: Account) -> some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
                 Text("Расчётный счёт").font(.subheadline)
                 Spacer()
-                Menu {
-                    Picker("Счёт", selection: $bank.selectedAccount) {
-                        ForEach(bank.accounts) { Text($0.name).tag($0.id) }
+                if bank.accounts.count > 1 {
+                    Menu {
+                        Picker("Счёт", selection: $bank.selectedAccount) {
+                            ForEach(bank.accounts) { Text("\($0.name) · \($0.id.suffix(4))").tag($0.id) }
+                        }
+                    } label: {
+                        Label(account.name, systemImage: "chevron.up.chevron.down")
+                            .font(.subheadline.weight(.semibold))
                     }
-                } label: {
-                    Label(bank.activeAccount.name, systemImage: "chevron.up.chevron.down")
+                    .tint(Theme.amber)
+                } else {
+                    Text(account.name)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.amber)
                 }
-                .tint(Theme.amber)
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text(money(bank.activeAccount.balance, bank.activeAccount.currency))
+                Text(money(account.balance, account.currency))
                     .font(.system(.largeTitle, design: .monospaced, weight: .semibold))
                     .minimumScaleFactor(0.65).lineLimit(1)
                     .accessibilityIdentifier("account-balance")
-                Text(bank.activeAccount.id).font(.footnote.monospaced()).foregroundStyle(.white.opacity(0.76))
+                Text(account.id).font(.footnote.monospaced()).foregroundStyle(.white.opacity(0.76))
             }
             HStack {
                 Button("Реквизиты", systemImage: "doc.on.doc") { sheet = .account }
@@ -142,6 +351,24 @@ struct HomeView: View {
             .font(.footnote.weight(.semibold))
         }
         .padding(18)
+        .foregroundStyle(.white)
+        .background(Theme.navy, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var noAccountsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Расчётные счета не открыты", systemImage: "exclamationmark.triangle")
+                .font(.headline)
+            Text("У клиента «\(bank.activeClient.shortTitle)» (УНП \(bank.activeClient.unp)) в базе АБС нет активных счетов IBAN.")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.82))
+            Button("Проверить поведение ИИ-агента →", action: openChat)
+                .buttonStyle(.bordered)
+                .tint(Theme.amber)
+                .font(.footnote.weight(.semibold))
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(.white)
         .background(Theme.navy, in: RoundedRectangle(cornerRadius: 16))
     }
@@ -181,7 +408,7 @@ struct EntryRow: View {
                 Text(entry.purpose).font(.subheadline).foregroundStyle(.secondary)
             }
             HStack {
-                Text(entry.status.caption).foregroundStyle(Theme.accent)
+                Text(entry.status.caption).foregroundStyle(entry.status == .signed ? .blue : Theme.accent)
                 Spacer()
                 if entry.favorite { Image(systemName: "star.fill").accessibilityLabel("В избранном") }
                 Text(entry.date.formatted(.dateTime.day().month().year().locale(Locale(identifier: "ru_RU"))))
@@ -234,7 +461,7 @@ struct DocumentsView: View {
                 }
             } header: {
                 HStack {
-                    Text(status?.rawValue ?? "Все документы")
+                    Text(status?.rawValue ?? "Все документы · \(bank.activeClient.shortTitle)")
                     Spacer()
                     Button(favorites ? "Показать все" : "Избранное", systemImage: favorites ? "star.fill" : "star") {
                         favorites.toggle()
@@ -330,14 +557,20 @@ struct FiltersView: View {
 }
 
 struct AccountDetails: View {
+    let clientName: String
+    let unp: String
     let account: Account
 
     var body: some View {
         List {
-            LabeledContent("Организация", value: "Студия Демо")
-            LabeledContent("Номер счёта", value: account.id)
+            LabeledContent("Организация", value: clientName)
+            LabeledContent("УНП", value: unp)
+            LabeledContent("Номер счёта (IBAN)", value: account.id)
+            LabeledContent("Банк", value: "ОАО 'СБЕР БАНК' Г.МИНСК (BPSBBY2X)")
             LabeledContent("Валюта", value: account.currency)
-            ShareLink(item: account.id) { Label("Поделиться реквизитами", systemImage: "square.and.arrow.up") }
+            ShareLink(item: "\(clientName)\nУНП: \(unp)\nIBAN: \(account.id)\nБИК: BPSBBY2X") {
+                Label("Поделиться реквизитами", systemImage: "square.and.arrow.up")
+            }
         }
         .navigationTitle("Реквизиты")
     }
@@ -379,4 +612,22 @@ struct StatementView: View {
         }
         .navigationTitle("Выписка")
     }
+}
+
+#Preview("Приложение") {
+    RootView()
+}
+
+#Preview("Главная") {
+    NavigationStack {
+        HomeView(bank: Bank(), showPending: {})
+    }
+    .tint(Theme.accent)
+}
+
+#Preview("Документы") {
+    NavigationStack {
+        DocumentsView(bank: Bank(), pendingOnly: .constant(false))
+    }
+    .tint(Theme.accent)
 }

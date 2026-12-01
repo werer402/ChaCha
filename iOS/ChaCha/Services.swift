@@ -25,7 +25,7 @@ struct ProductsView: View {
             Section("Сервисы для бизнеса") {
                 product("Кредитные возможности", icon: "chart.bar", description: "Демо-заявка на финансирование бизнеса.")
                 NavigationLink {
-                    CounterpartyView()
+                    CounterpartyView(bank: bank)
                 } label: { Label("Проверка контрагента", systemImage: "magnifyingglass") }
                 product("Зарплатный проект", icon: "person.2", description: "Выплаты сотрудникам.")
                 product("Эквайринг", icon: "point.3.connected.trianglepath.dotted", description: "Приём платежей.")
@@ -79,7 +79,7 @@ struct ApplicationForm: View {
         case .product:
             !category.isEmpty && !person.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 (email.isEmpty || (email.contains("@") && email.split(separator: "@").count == 2))
-        case .certificate: true
+        case .certificate: bank.activeAccount != nil
         }
     }
 
@@ -114,7 +114,7 @@ struct ApplicationForm: View {
                 }
             case .certificate:
                 Section("Параметры справки") {
-                    LabeledContent("Счёт", value: bank.activeAccount.id)
+                    LabeledContent("Счёт", value: bank.activeAccount?.id ?? "Счёт не открыт")
                     DatePicker("Остаток на дату", selection: $statementDate, in: ...Date.now, displayedComponents: .date)
                     options("Формат", selection: $format, items: ["Электронный", "Бумажный"], placeholder: false)
                 }
@@ -122,7 +122,7 @@ struct ApplicationForm: View {
             Section {
                 Button("Проверить и отправить", action: prepare).disabled(!valid)
             } footer: {
-                Text("Используйте вымышленные данные.")
+                Text("Используйте синтетические данные.")
             }
         }
         .navigationTitle(kind.rawValue)
@@ -164,42 +164,69 @@ struct ApplicationForm: View {
                         "Мобильный телефон": mobile, "Рабочий телефон": workPhone, "Почта": email]
         case .certificate: ["Формат": format, "Остаток на дату": statementDate.formatted(date: .numeric, time: .omitted)]
         }
-        review = Entry(title: kind.rawValue, purpose: category, account: kind == .certificate ? bank.activeAccount.id : nil,
+        review = Entry(title: kind.rawValue, purpose: category, account: kind == .certificate ? bank.activeAccount?.id : nil,
                        details: details.filter { !$0.value.isEmpty })
     }
 }
 
 struct CounterpartyView: View {
+    let bank: Bank
     @State private var search = ""
 
     var body: some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let results = Recipient.directory.filter {
-            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || ($0.unp ?? "").localizedCaseInsensitiveContains(query)
+        let results = bank.counterparties.filter {
+            query.isEmpty ||
+            $0.name.localizedCaseInsensitiveContains(query) ||
+            $0.unp.localizedCaseInsensitiveContains(query) ||
+            $0.account.localizedCaseInsensitiveContains(query)
         }
         List {
-            if results.isEmpty { ContentUnavailableView("Совпадений нет", systemImage: "magnifyingglass") }
+            if results.isEmpty {
+                ContentUnavailableView("Контрагенты не найдены", systemImage: "magnifyingglass")
+            }
             ForEach(results) { party in
-                VStack(alignment: .leading) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(party.name).fontWeight(.semibold)
-                    Text(party.unp ?? "").foregroundStyle(.secondary)
+                    Text("УНП \(party.unp) · БИК \(party.bic)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(party.account)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 2)
             }
         }
         .navigationTitle("Контрагенты")
-        .searchable(text: $search, prompt: "Название или УНП")
+        .searchable(text: $search, prompt: "Название, УНП или IBAN")
     }
 }
 
 struct InfoView: View {
-    let bank: Bank
+    @Bindable var bank: Bank
 
     var body: some View {
         List {
+            Section("Демо для жюри VADAROD") {
+                NavigationLink {
+                    JuryPanelView(bank: bank)
+                } label: {
+                    Label("Пульт жюри, Сервер и Аудит-лог", systemImage: "slider.horizontal.3")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Theme.navy)
+                }
+            }
+
             Section("Управление") {
-                item("Профиль организации", icon: "building.2") { LabeledContent("Организация", value: "Студия Демо") }
+                item("Профиль организации", icon: "building.2") {
+                    LabeledContent("Наименование", value: bank.activeClient.name)
+                    LabeledContent("УНП", value: bank.activeClient.unp)
+                    LabeledContent("Руководитель", value: bank.activeClient.chiefName)
+                    LabeledContent("Открыто счетов", value: "\(bank.accounts.count)")
+                }
                 item("Уведомления", icon: "bell") { Text("На подпись: \(bank.entries.filter { $0.status == .pending }.count)") }
-                item("Пароли и безопасность", icon: "lock") { Text("Учебный режим открывается без банковского пароля.") }
+                item("Пароли и безопасность", icon: "lock") { Text("Подписание платёжных документов защищено одноразовым SMS-кодом (OTP_SMS).") }
                 item("Журнал действий", icon: "list.bullet.rectangle") {
                     if bank.journal.isEmpty { Text("Действий пока нет") }
                     ForEach(bank.journal) { event in
@@ -210,6 +237,7 @@ struct InfoView: View {
                     }
                 }
             }
+
             Section("Обратная связь") {
                 NavigationLink {
                     InboxView(bank: bank)
@@ -225,16 +253,22 @@ struct InfoView: View {
                     RatingView()
                 } label: { Label("Оценить приложение", systemImage: "star") }
             }
+
             Section("Справка") {
                 item("Курсы валют", icon: "dollarsign.circle") { Text("USD · 3,25 BYN (учебный курс)") }
-                item("Отделения на карте", icon: "map") { Text("В учебном режиме список отделений недоступен.") }
-                item("Новости", icon: "newspaper") { Text("Учебная лента пуста.") }
-                NavigationLink {
-                    AccountDetails(account: bank.activeAccount)
-                } label: { Label("Реквизиты", systemImage: "doc.on.doc") }
-                item("Банковский день", icon: "clock") { Text("Симуляция работает круглосуточно.") }
-                item("Политика обработки ПД", icon: "hand.raised") { Text("Учебные записи хранятся на устройстве. Вводите вымышленные данные.") }
-                item("О приложении", icon: "info.circle") { Text("ChaCha · Демо для хакатона") }
+                item("Отделения на карте", icon: "map") { Text("ОАО 'СБЕР БАНК' Г.МИНСК · БИК BPSBBY2X") }
+                if let acc = bank.activeAccount {
+                    NavigationLink {
+                        AccountDetails(clientName: bank.activeClient.name, unp: bank.activeClient.unp, account: acc)
+                    } label: { Label("Реквизиты", systemImage: "doc.on.doc") }
+                }
+                item("Банковский день и BISS", icon: "clock") {
+                    Text("«Принят банком» означает приём ЭПД в АБС и формирование ISO 20022 MX pain.001 для системы BISS. Зачисление получателю происходит после межбанковского расчёта.")
+                }
+                item("Политика обработки ПД", icon: "hand.raised") {
+                    Text("Используются исключительно синтетические профили Хакатона. Обработка выполняется в локальном контуре без отправки данных в публичные LLM.")
+                }
+                item("О приложении", icon: "info.circle") { Text("ChaCha · Space Hackathon with VADAROD") }
             }
         }
         .navigationTitle("Инфо")
@@ -259,7 +293,7 @@ struct InboxView: View {
                 ForEach(bank.messages) { item in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.action)
-                        Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                        Text(eventDateString(item.date)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -274,6 +308,10 @@ struct InboxView: View {
         }
         .onAppear { if message.isEmpty { message = template } }
         .navigationTitle("Переписка")
+    }
+
+    private func eventDateString(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
     }
 }
 
@@ -292,4 +330,18 @@ struct RatingView: View {
         .onAppear { rating = saved }
         .navigationTitle("Оценка")
     }
+}
+
+#Preview("Продукты") {
+    NavigationStack {
+        ProductsView(bank: Bank())
+    }
+    .tint(Theme.accent)
+}
+
+#Preview("Инфо") {
+    NavigationStack {
+        InfoView(bank: Bank())
+    }
+    .tint(Theme.accent)
 }

@@ -1,0 +1,1 @@
+"""ChaCha Hackathon Backend package."""

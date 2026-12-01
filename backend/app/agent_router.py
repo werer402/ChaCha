@@ -1,0 +1,205 @@
+"""Agent, SMS Confirmation, Whisper STT, Audit Log, and Jury Fault Injection routers."""
+from __future__ import annotations
+
+import uuid
+from typing import Annotated, Any
+
+import httpx
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+
+from .agent_orchestrator import DEMO_JWT, AgentOrchestrator
+from .audit import AuditLogger
+from .bank_store import BankStore
+from .schemas import (
+    AgentCancelRequest,
+    AgentChatRequest,
+    AgentChatResponse,
+    AgentConfirmSmsRequest,
+    AgentConfirmSmsResponse,
+    AgentSmsRequest,
+    AuditEntry,
+    DocumentStatus,
+    FaultConfig,
+    RequestSmsResponse,
+)
+from .speech import SpeechTranscriber
+
+
+def create_agent_and_demo_router(
+    asgi_app: Any,
+    store: BankStore,
+    audit: AuditLogger,
+    orchestrator: AgentOrchestrator,
+    speech: SpeechTranscriber,
+) -> APIRouter:
+    router = APIRouter(tags=["AI Agent & Jury Controls"])
+
+    @router.post("/api/agent/chat", response_model=AgentChatResponse)
+    async def agent_chat(body: AgentChatRequest) -> AgentChatResponse:
+        return await orchestrator.handle_chat(
+            session_id=body.sessionId,
+            client_id=body.clientId,
+            message=body.message,
+            preferred_account=body.preferredAccount,
+        )
+
+    @router.post("/api/agent/request-sms", response_model=RequestSmsResponse)
+    async def agent_request_sms(body: AgentSmsRequest) -> RequestSmsResponse:
+        req_id = str(uuid.uuid4())
+        transport = httpx.ASGITransport(app=asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
+            resp = await client.post(
+                f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/request-sms",
+                headers={
+                    "Authorization": DEMO_JWT,
+                    "X-Request-ID": req_id,
+                    "X-Session-ID": body.sessionId,
+                },
+            )
+        if resp.status_code != 200:
+            detail = resp.json().get("message", "Не удалось запросить SMS-код")
+            raise HTTPException(status_code=resp.status_code, detail=detail)
+
+        ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
+            ctx.pending_draft.status = "sms_sent"
+        return RequestSmsResponse(**resp.json())
+
+    @router.post("/api/agent/confirm-sms", response_model=AgentConfirmSmsResponse)
+    async def agent_confirm_sms(body: AgentConfirmSmsRequest) -> AgentConfirmSmsResponse:
+        audit.log(
+            "USER_CONFIRMED",
+            f"Пользователь ввёл SMS-код и подтвердил отправку документа #{body.documentId}",
+            session_id=body.sessionId,
+            client_id=body.clientId,
+            details={"documentId": body.documentId, "signType": "OTP_SMS"},
+        )
+
+        req_id = str(uuid.uuid4())
+        idem_key = str(uuid.uuid4())
+        transport = httpx.ASGITransport(app=asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
+            sign_resp = await client.post(
+                f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/sign",
+                headers={
+                    "Authorization": DEMO_JWT,
+                    "X-Request-ID": req_id,
+                    "X-Session-ID": body.sessionId,
+                    "X-Idempotency-Key": idem_key,
+                },
+                json={
+                    "signerId": 30700047,
+                    "postClientSignerId": 1100000025,
+                    "signType": "OTP_SMS",
+                    "signature": body.smsCode.strip(),
+                },
+            )
+            if sign_resp.status_code != 200:
+                detail = sign_resp.json().get("message", "Ошибка проверки SMS-кода или подписания")
+                raise HTTPException(status_code=sign_resp.status_code, detail=detail)
+
+            signed_doc = sign_resp.json()
+            attrs = {a["enumName"]: a["value"] for a in signed_doc.get("attributes", [])}
+            acc_num = attrs.get("COMMON_COLUMNS_CUSTOMER_ACCOUNT", "")
+            amount = attrs.get("COMMON_COLUMNS_AMOUNT", "0.00")
+            cp_name = attrs.get("COMMON_COLUMNS_CONTRAGENT", "")
+
+            bal_resp = await client.get(
+                f"/api/v1/accounts/{acc_num}/balance",
+                headers={
+                    "Authorization": DEMO_JWT,
+                    "X-Request-ID": str(uuid.uuid4()),
+                    "X-Session-ID": body.sessionId,
+                },
+            )
+            updated_balance = bal_resp.json().get("balance", "0.00") if bal_resp.status_code == 200 else "0.00"
+
+        ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
+            ctx.pending_draft.status = "confirmed"
+            ctx.pending_draft = None
+
+        status_obj = DocumentStatus(**signed_doc["status"])
+        return AgentConfirmSmsResponse(
+            sessionId=body.sessionId,
+            documentId=body.documentId,
+            status=status_obj,
+            updatedBalance=updated_balance,
+            accountNumber=acc_num,
+            reply=(
+                f"Документ **#{body.documentId}** ({cp_name}, {amount} BYN) успешно подписан SMS-кодом и переведён в статус "
+                f"**«{status_obj.name}»**.\n\n"
+                f"• Актуальный остаток на счёте `{acc_num}`: **{updated_balance} BYN**\n"
+                "• Примечание СДБО: «Принят банком» означает приём в АБС и формирование сообщения ISO 20022 MX `pain.001` для системы BISS (зачисление получателю происходит после межбанковского расчёта)."
+            ),
+            steps=["USER_CONFIRMED", f"POST /documents/{body.documentId}/sign (OTP_SMS)", "GET /balance"],
+        )
+
+    @router.post("/api/agent/cancel")
+    async def agent_cancel_draft(body: AgentCancelRequest) -> dict[str, Any]:
+        ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
+            ctx.pending_draft.status = "cancelled"
+            ctx.pending_draft = None
+
+        audit.log(
+            "USER_CANCELLED",
+            f"Отправка документа #{body.documentId} отменена пользователем",
+            session_id=body.sessionId,
+            client_id=body.clientId,
+            details={"documentId": body.documentId, "reason": body.reason or "Отмена пользователем"},
+        )
+        return {
+            "status": "cancelled",
+            "documentId": body.documentId,
+            "reply": f"Остановился. Отправка документа #{body.documentId} отменена, средства на счёте не списывались. Факт отмены зафиксирован в аудит-логе.",
+        }
+
+    @router.post("/api/agent/transcribe")
+    async def transcribe_voice(file: UploadFile = File(...)) -> dict[str, Any]:
+        audio_bytes = await file.read()
+        try:
+            result = await speech.transcribe(audio_bytes)
+            audit.log(
+                "VOICE_TRANSCRIBED",
+                f"Распознан голосовой запрос ({result['durationMs']} мс): «{result['text'][:80]}»",
+                details={"engine": result["engine"], "bytes": len(audio_bytes)},
+            )
+            return result
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @router.get("/api/audit/logs", response_model=list[AuditEntry])
+    def get_audit_logs(
+        clientId: Annotated[int | None, Query()] = None,
+        sessionId: Annotated[str | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> list[AuditEntry]:
+        return audit.list_events(client_id=clientId, session_id=sessionId, limit=limit)
+
+    @router.get("/api/demo/faults", response_model=FaultConfig)
+    def get_faults() -> FaultConfig:
+        return store.faults
+
+    @router.post("/api/demo/faults", response_model=FaultConfig)
+    def set_faults(config: FaultConfig) -> FaultConfig:
+        store.faults = config
+        audit.log(
+            "DEMO_FAULTS_UPDATED",
+            f"Обновлены настройки симуляции ошибок API 500: {config.model_dump()}",
+            details=config.model_dump(),
+        )
+        return store.faults
+
+    @router.post("/api/demo/reset")
+    def reset_demo_state(clearAudit: Annotated[bool, Query()] = False) -> dict[str, Any]:
+        store.reset()
+        orchestrator.sessions.clear()
+        if clearAudit:
+            audit.clear()
+        audit.log("DEMO_RESET", "Состояние счетов, документов и сбоев сброшено к эталонному набору Хакатона")
+        return {"status": "ok", "clients": len(store.clients), "accounts": len(store.accounts)}
+
+    return router

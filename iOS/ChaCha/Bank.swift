@@ -2,17 +2,22 @@ import Foundation
 import Observation
 
 enum Status: String, CaseIterable, Codable, Identifiable {
-    case executed = "Исполненные", pending = "На подпись", signed = "Подписанные"
-    case processing = "В обработке", rejected = "Отказанные", draft = "Черновики"
+    case executed = "Исполненные"
+    case pending = "На подпись"
+    case signed = "Принят банком"
+    case processing = "В обработке"
+    case rejected = "Отказанные"
+    case draft = "Черновики"
 
     var id: String { rawValue }
     var caption: String {
         switch self {
         case .executed: "Исполнен"
-        case .signed: "Подписан"
-        case .rejected: "Отказан"
+        case .pending: "Готов к подписанию"
+        case .signed: "Принят банком"
+        case .rejected: "Отклонён"
         case .draft: "Черновик"
-        default: rawValue
+        case .processing: "В обработке"
         }
     }
 }
@@ -24,13 +29,63 @@ enum Direction: String, CaseIterable, Identifiable {
 
 struct Account: Identifiable, Codable {
     let id: String
+    let clientId: Int
     let name: String
     let currency: String
     var balance: Int
 }
 
+struct BankClientProfile: Identifiable, Codable {
+    let id: Int
+    let name: String
+    let unp: String
+    let opfShort: String
+    let chiefName: String
+    let chiefPhone: String
+    let accounts: [String]
+
+    var shortTitle: String {
+        if name.hasPrefix("Индивидуальный предприниматель ") {
+            let fio = name.replacingOccurrences(of: "Индивидуальный предприниматель ", with: "")
+            let parts = fio.split(separator: " ")
+            if parts.count >= 3 {
+                return "ИП \(parts[0]) \(parts[1].prefix(1)).\(parts[2].prefix(1))."
+            }
+            return "ИП \(fio)"
+        }
+        return name
+    }
+
+    var juryScenarioHint: String {
+        switch id {
+        case 2000000020: return "Основной ИП · 2 счёта · 6 платежей"
+        case 2000000021: return "ИП · 1 счёт (36 750 BYN) · 4 платежа"
+        case 2000000022: return "Кассовый разрыв · баланс 18 BYN"
+        case 2000000023: return "Пустая история · 0 операций"
+        case 2000000024: return "Edge-кейс · нет открытых счетов"
+        case 2000000030: return "ЮЛ · 4 счёта · 8 платежей"
+        case 2000000031: return "ЮЛ · 3 счёта · 6 платежей"
+        case 2000000032: return "ЮЛ · низкий остаток (205 BYN)"
+        case 2000000033: return "ЮЛ · 1 счёт · 0 операций"
+        case 2000000034: return "ЮЛ · нет открытых счетов"
+        default: return opfShort
+        }
+    }
+}
+
+struct CounterpartyRecord: Identifiable, Codable {
+    var id: String { "\(counterpartyId)-\(account)" }
+    let counterpartyId: String
+    let name: String
+    let unp: String
+    let account: String
+    let bank: String
+    let bic: String
+}
+
 struct Entry: Identifiable, Codable {
     var id = UUID()
+    var backendDocumentId: Int? = nil
     var date = Date()
     var status: Status = .draft
     var title: String
@@ -112,7 +167,7 @@ func cents(_ input: String) -> Int? {
 func money(_ amount: Int, _ currency: String) -> String {
     let value = Decimal(amount) / 100
     let formatted = value.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ru_RU")))
-    return "\(formatted) \(currency)"
+    return currency.isEmpty ? formatted : "\(formatted) \(currency)"
 }
 
 struct HistoryEvent: Identifiable, Codable {
@@ -121,131 +176,369 @@ struct HistoryEvent: Identifiable, Codable {
     var action: String
 }
 
-@Observable final class Bank {
-    private struct Snapshot: Codable {
-        var accounts: [Account]
-        var entries: [Entry]
-        var journal: [HistoryEvent] = []
-        var messages: [HistoryEvent] = []
+// MARK: - Bundled SeedData.json Decoder
+
+private struct BundledSeedRoot: Decodable {
+    struct RawClient: Decodable {
+        struct OpfType: Decodable {
+            let nameShort: String
+        }
+        struct Contacts: Decodable {
+            let chiefName: String
+            let chiefPhone: String
+        }
+        let id: Int
+        let name: String
+        let unp: String
+        let type: OpfType
+        let contacts: Contacts
+        let accounts: [String]
     }
 
-    private let defaults: UserDefaults
-    private let key = "ChaCha.iOS.bank.v1"
-    private var snapshot: Snapshot
-    var accounts: [Account] { snapshot.accounts }
-    var entries: [Entry] { snapshot.entries }
-    var journal: [HistoryEvent] { snapshot.journal }
-    var messages: [HistoryEvent] { snapshot.messages }
-    var selectedAccount = "DEMO-BYN-01"
-    var activeAccount: Account { accounts.first(where: { $0.id == selectedAccount }) ?? accounts[0] }
+    struct RawAccount: Decodable {
+        struct Curr: Decodable { let alphaCode: String }
+        let accountNumber: String
+        let clientId: Int
+        let name: String
+        let currency: Curr
+        let balance: String
+    }
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        if let data = defaults.data(forKey: key), let stored = try? JSONDecoder().decode(Snapshot.self, from: data) {
-            snapshot = stored
-        } else {
-            snapshot = Self.seed()
+    struct RawCounterparty: Decodable {
+        let counterparty_id: String
+        let name: String
+        let unp: String
+        let account: String
+        let bank: String
+        let bic: String
+    }
+
+    struct RawDocument: Decodable {
+        struct Attr: Decodable {
+            let enumName: String
+            let value: String?
+        }
+        struct Stat: Decodable {
+            let id: Int
+            let name: String
+        }
+        let id: Int
+        let docType: String
+        let attributes: [Attr]
+        let status: Stat
+        let isFavorite: Bool
+    }
+
+    let clients: [RawClient]
+    let accounts: [RawAccount]
+    let counterpartiesByClient: [String: [RawCounterparty]]
+    let documentsByClient: [String: [RawDocument]]
+}
+
+@Observable final class Bank {
+    private struct Snapshot: Codable {
+        var selectedClientId: Int = 2000000020
+        var clients: [BankClientProfile]
+        var allAccounts: [Account]
+        var entriesByClient: [Int: [Entry]]
+        var counterpartiesByClient: [Int: [CounterpartyRecord]]
+        var journal: [HistoryEvent] = []
+        var messages: [HistoryEvent] = []
+        var localAudit: [RemoteAuditEntry] = []
+    }
+
+    let api = BackendClient()
+    private let defaults: UserDefaults
+    private let key = "ChaCha.iOS.hackathonBank.v2"
+    private var snapshot: Snapshot
+
+    var isBackendConnected = false
+    var backendStatusText = "Локальный контур (офлайн-база Хакатона)"
+    var ollamaStatusText = "Резервный NLU-контур"
+    var whisperReady = false
+    var faults = RemoteFaultConfig()
+    var remoteAuditLogs: [RemoteAuditEntry] = []
+
+    var clients: [BankClientProfile] { snapshot.clients }
+
+    var selectedClientId: Int {
+        get { snapshot.selectedClientId }
+        set {
+            guard snapshot.selectedClientId != newValue else { return }
+            snapshot.selectedClientId = newValue
+            let cAccs = accounts
+            selectedAccount = cAccs.first?.id ?? ""
+            persist()
+            Task { await refreshActiveClientFromBackend() }
         }
     }
 
-    private static func seed() -> Snapshot {
-        let accounts = [
-            Account(id: "DEMO-BYN-01", name: "Основной счёт", currency: "BYN", balance: 300000),
-            Account(id: "DEMO-BYN-02", name: "Резерв", currency: "BYN", balance: 20000),
-            Account(id: "DEMO-USD-03", name: "Счёт в долларах", currency: "USD", balance: 45000),
-            Account(id: "DEMO-RUB-04", name: "Счёт в российских рублях", currency: "RUB", balance: 1200000),
-        ]
-        let past = Calendar.current.date(byAdding: .day, value: -2, to: .now) ?? .now
-        return Snapshot(accounts: accounts, entries: [
-            Entry(status: .pending, title: "Платёжное поручение", party: "Линия Демо",
-                  purpose: "Расходные материалы", account: accounts[0].id, destination: "DEMO-BYN-102",
-                  amount: 10000, currency: "BYN", details: ["УНП": "DEMO-102"]),
-            Entry(status: .pending, title: "Справка об остатках", purpose: "В электронном виде"),
-            Entry(date: past, status: .executed, title: "Платёжное поручение", party: "Маяк Демо",
-                  purpose: "Оплата поставки", account: accounts[0].id, destination: "DEMO-BYN-101",
-                  amount: 48000, currency: "BYN", details: ["УНП": "DEMO-101"]),
-            Entry(date: past, status: .executed, title: "Поступление", party: "Парус Демо",
-                  purpose: "Оплата услуг", account: accounts[0].id, destination: "DEMO-BYN-103",
-                  amount: 180000, currency: "BYN", incoming: true, details: ["УНП": "DEMO-103"]),
-        ])
+    var activeClient: BankClientProfile {
+        clients.first(where: { $0.id == selectedClientId }) ?? clients[0]
+    }
+
+    var accounts: [Account] {
+        snapshot.allAccounts.filter { $0.clientId == selectedClientId }
+    }
+
+    var entries: [Entry] {
+        snapshot.entriesByClient[selectedClientId] ?? []
+    }
+
+    var counterparties: [CounterpartyRecord] {
+        snapshot.counterpartiesByClient[selectedClientId] ?? []
+    }
+
+    var journal: [HistoryEvent] { snapshot.journal }
+    var messages: [HistoryEvent] { snapshot.messages }
+    var selectedAccount = ""
+
+    var activeAccount: Account? {
+        let list = accounts
+        guard !list.isEmpty else { return nil }
+        return list.first(where: { $0.id == selectedAccount }) ?? list[0]
+    }
+
+    var displayedAuditLogs: [RemoteAuditEntry] {
+        isBackendConnected && !remoteAuditLogs.isEmpty ? remoteAuditLogs : snapshot.localAudit
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: key),
+           let stored = try? JSONDecoder().decode(Snapshot.self, from: data),
+           !stored.clients.isEmpty {
+            snapshot = stored
+        } else {
+            snapshot = Self.loadBundledSeed()
+        }
+        selectedAccount = accounts.first?.id ?? ""
+    }
+
+    func resetAllToSeed() {
+        snapshot = Self.loadBundledSeed()
+        faults = RemoteFaultConfig()
+        selectedAccount = accounts.first?.id ?? ""
+        appendLocalAudit(eventType: "DEMO_RESET", summary: "Состояние всех 10 клиентов сброшено к эталонной базе Хакатона")
+        persist()
+        Task {
+            try? await api.resetDemo(clearAudit: false)
+            await syncBackendHealthAndData()
+        }
+    }
+
+    @MainActor
+    func syncBackendHealthAndData() async {
+        do {
+            let health = try await api.checkHealth()
+            isBackendConnected = true
+            faults = health.faults
+            backendStatusText = "FastAPI подключён (\(health.clientsLoaded) клиентов)"
+            if health.ollama.ready, let active = health.ollama.activeModel {
+                ollamaStatusText = "Ollama: \(active)"
+            } else if health.ollama.connected {
+                ollamaStatusText = "Ollama запущена (модель не скачана → Guarded NLU)"
+            } else {
+                ollamaStatusText = "Ollama офлайн → Guarded NLU"
+            }
+            whisperReady = health.whisper.ready
+            await refreshActiveClientFromBackend()
+        } catch {
+            isBackendConnected = false
+            backendStatusText = "Офлайн-контур на устройстве (сервер \(api.baseURLString) недоступен)"
+        }
+    }
+
+    @MainActor
+    func refreshActiveClientFromBackend() async {
+        guard isBackendConnected else { return }
+        let cid = selectedClientId
+        let cAccs = snapshot.allAccounts.enumerated().filter { $0.element.clientId == cid }
+        for (idx, acc) in cAccs {
+            if let balStr = try? await api.fetchBalance(iban: acc.id), let c = cents(balStr) {
+                snapshot.allAccounts[idx].balance = c
+            }
+        }
+        if let docsData = try? await api.fetchDocumentsData(clientId: cid),
+           let rawDocs = try? JSONDecoder().decode([BundledSeedRoot.RawDocument].self, from: docsData) {
+            snapshot.entriesByClient[cid] = rawDocs.map(Self.convertRawDoc)
+        }
+        if let logs = try? await api.fetchAuditLogs(limit: 100) {
+            remoteAuditLogs = logs
+        }
+        persist()
+    }
+
+    @MainActor
+    func applyFaults(_ updated: RemoteFaultConfig) async {
+        faults = updated
+        appendLocalAudit(
+            eventType: "DEMO_FAULTS_UPDATED",
+            summary: updated.anyEnabled ? "Включена симуляция сбоя API 500" : "Симуляция сбоев API 500 отключена"
+        )
+        if isBackendConnected, let remote = try? await api.updateFaults(updated) {
+            faults = remote
+            if let logs = try? await api.fetchAuditLogs(limit: 100) {
+                remoteAuditLogs = logs
+            }
+        }
+    }
+
+    func appendLocalAudit(
+        eventType: String,
+        summary: String,
+        method: String? = nil,
+        endpoint: String? = nil,
+        statusCode: Int? = nil,
+        requestId: String? = UUID().uuidString,
+        idempotencyKey: String? = nil,
+        sessionId: String? = nil,
+        details: [String: AnyCodableValue] = [:]
+    ) {
+        let nextId = (snapshot.localAudit.first?.id ?? 0) + 1
+        let item = RemoteAuditEntry(
+            id: nextId,
+            timestamp: ISO8601DateFormatter().string(from: .now),
+            sessionId: sessionId,
+            clientId: selectedClientId,
+            requestId: requestId,
+            idempotencyKey: idempotencyKey,
+            eventType: eventType,
+            method: method,
+            endpoint: endpoint,
+            statusCode: statusCode,
+            durationMs: Double.random(in: 1.8...9.4),
+            summary: summary,
+            details: details
+        )
+        snapshot.localAudit.insert(item, at: 0)
+        persist()
     }
 
     func operations(account: String, direction: Direction = .all, filters: Filters = Filters()) -> [Entry] {
         entries.filter { entry in
-            entry.account == account && entry.status == .executed && entry.amount != nil &&
+            entry.account == account && [.executed, .signed].contains(entry.status) && entry.amount != nil &&
             (direction == .all || entry.incoming == (direction == .income)) && filters.includes(entry)
         }.sorted { $0.date > $1.date }
     }
 
     func toggleFavorite(_ id: Entry.ID) {
-        guard let index = snapshot.entries.firstIndex(where: { $0.id == id }) else { return }
-        snapshot.entries[index].favorite.toggle()
+        guard var list = snapshot.entriesByClient[selectedClientId],
+              let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].favorite.toggle()
+        snapshot.entriesByClient[selectedClientId] = list
         persist()
     }
 
     func addFavorites(_ ids: Set<Entry.ID>) {
-        for index in snapshot.entries.indices where ids.contains(snapshot.entries[index].id) {
-            snapshot.entries[index].favorite = true
+        guard var list = snapshot.entriesByClient[selectedClientId] else { return }
+        for index in list.indices where ids.contains(list[index].id) {
+            list[index].favorite = true
         }
+        snapshot.entriesByClient[selectedClientId] = list
         persist()
     }
 
     func saveDraft(_ entry: Entry) {
-        guard !entries.contains(where: { $0.id == entry.id }) else { return }
-        snapshot.entries.insert(entry, at: 0)
+        var list = snapshot.entriesByClient[selectedClientId] ?? []
+        guard !list.contains(where: { $0.id == entry.id }) else { return }
+        var saved = entry
+        saved.status = .pending
+        list.insert(saved, at: 0)
+        snapshot.entriesByClient[selectedClientId] = list
+        appendLocalAudit(
+            eventType: "DRAFT_CREATED",
+            summary: "Создан черновик платежа · \(entry.party.isEmpty ? entry.title : entry.party)",
+            method: "POST",
+            endpoint: "/api/v1/clients/\(selectedClientId)/documents",
+            statusCode: 201,
+            idempotencyKey: UUID().uuidString
+        )
         record("Сохранён черновик · \(entry.title)")
     }
 
     enum PaymentError: LocalizedError {
-        case unavailable, incomplete, insufficient, sameAccount
+        case unavailable, incomplete, insufficient, sameAccount, backend500
         var errorDescription: String? {
             switch self {
             case .unavailable: "Документ уже обработан."
             case .incomplete: "Проверьте реквизиты платежа."
             case .insufficient: "Недостаточно средств на счёте."
             case .sameAccount: "Выберите разные счета в одной валюте."
+            case .backend500: "Сервис шлюза АБС вернул ошибку 500 (включён режим симуляции сбоя)."
             }
         }
     }
 
     func confirm(_ entry: Entry) throws {
-        let index = entries.firstIndex(where: { $0.id == entry.id })
-        if let index, ![Status.draft, .pending].contains(entries[index].status) { throw PaymentError.unavailable }
+        if faults.global500 || faults.sign500 {
+            appendLocalAudit(
+                eventType: "API_ERROR",
+                summary: "POST /sign → 500 (симуляция сбоя шлюза АБС)",
+                method: "POST",
+                endpoint: "/api/v1/clients/\(selectedClientId)/documents/sign",
+                statusCode: 500
+            )
+            throw PaymentError.backend500
+        }
+
+        var list = snapshot.entriesByClient[selectedClientId] ?? []
+        let index = list.firstIndex(where: { $0.id == entry.id })
+        if let index, ![Status.draft, .pending].contains(list[index].status) { throw PaymentError.unavailable }
         var result = entry
-        if let index { result.favorite = entries[index].favorite }
+        if let index { result.favorite = list[index].favorite }
         result.date = .now
+
         if let amount = entry.amount {
-            guard amount > 0, let source = accounts.firstIndex(where: { $0.id == entry.account }),
-                  let destination = entry.destination, !destination.isEmpty, entry.currency == accounts[source].currency,
+            guard amount > 0,
+                  let source = snapshot.allAccounts.firstIndex(where: { $0.id == entry.account && $0.clientId == selectedClientId }),
+                  let destination = entry.destination, !destination.isEmpty,
+                  entry.currency == snapshot.allAccounts[source].currency,
                   !entry.purpose.isEmpty, !entry.incoming else { throw PaymentError.incomplete }
-            guard accounts[source].balance >= amount else { throw PaymentError.insufficient }
-            let target = accounts.firstIndex(where: { $0.id == destination })
-            if let target, target == source || accounts[target].currency != accounts[source].currency {
+
+            guard snapshot.allAccounts[source].balance >= amount else { throw PaymentError.insufficient }
+            let target = snapshot.allAccounts.firstIndex(where: { $0.id == destination && $0.clientId == selectedClientId })
+            if let target, target == source || snapshot.allAccounts[target].currency != snapshot.allAccounts[source].currency {
                 throw PaymentError.sameAccount
             }
-            snapshot.accounts[source].balance -= amount
-            result.status = .executed
+            snapshot.allAccounts[source].balance -= amount
+            result.status = .signed
             if let target {
-                snapshot.accounts[target].balance += amount
+                snapshot.allAccounts[target].balance += amount
                 var receipt = result
                 receipt.id = UUID()
                 receipt.account = destination
                 receipt.destination = entry.account
                 receipt.incoming = true
+                receipt.status = .executed
                 receipt.title = "Перевод со своего счёта"
-                receipt.party = accounts[source].name
-                snapshot.entries.append(receipt)
+                receipt.party = snapshot.allAccounts[source].name
+                list.append(receipt)
             }
         } else {
             result.status = .processing
         }
-        if let index { snapshot.entries[index] = result } else { snapshot.entries.insert(result, at: 0) }
+
+        if let index { list[index] = result } else { list.insert(result, at: 0) }
+        snapshot.entriesByClient[selectedClientId] = list
+        appendLocalAudit(
+            eventType: "DOCUMENT_SIGNED",
+            summary: "Подписан и принят банком · \(result.party.isEmpty ? result.title : result.party) (\(money(result.amount ?? 0, result.currency ?? "BYN")))",
+            method: "POST",
+            endpoint: "/api/v1/clients/\(selectedClientId)/documents/\(result.backendDocumentId ?? 20096001)/sign",
+            statusCode: 200,
+            idempotencyKey: UUID().uuidString
+        )
         record("Подтверждена отправка · \(result.title)")
     }
 
     func sendDemoMessage(_ message: String) {
         snapshot.messages.insert(HistoryEvent(action: message), at: 0)
         record("Сохранено сообщение")
+    }
+
+    func logAgentAction(_ action: String) {
+        record(action)
     }
 
     private func record(_ action: String) {
@@ -255,5 +548,120 @@ struct HistoryEvent: Identifiable, Codable {
 
     private func persist() {
         if let encoded = try? JSONEncoder().encode(snapshot) { defaults.set(encoded, forKey: key) }
+    }
+
+    private static func convertRawDoc(_ raw: BundledSeedRoot.RawDocument) -> Entry {
+        var map: [String: String] = [:]
+        for a in raw.attributes {
+            if let v = a.value { map[a.enumName] = v }
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd.MM.yyyy"
+        let docDate = map["COMMON_COLUMNS_DOC_DATE"].flatMap(formatter.date(from:)) ?? .now
+        let amountCents = map["COMMON_COLUMNS_AMOUNT"].flatMap(cents) ?? 0
+        let status: Status = switch raw.status.id {
+        case 17041: .executed
+        case 17020: .signed
+        case 17010: .pending
+        case 17001: .draft
+        default: .executed
+        }
+        var details: [String: String] = [:]
+        if let unp = map["COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"] { details["УНП"] = unp }
+        if let bic = map["COMMON_COLUMNS_CONTRAGENT_BANK_BIC"] { details["БИК банка"] = bic }
+        if let bankName = map["CONTRAGENT_BANK_NAME"] { details["Банк получателя"] = bankName }
+        if let docNum = map["COMMON_COLUMNS_DOC_NUMBER"] { details["Номер документа"] = docNum }
+        if let ref = map["COMMON_COLUMNS_DOC_REFERENCE"] { details["Референс АБС"] = ref }
+
+        return Entry(
+            backendDocumentId: raw.id,
+            date: docDate,
+            status: status,
+            title: "Платёжное поручение №\(map["COMMON_COLUMNS_DOC_NUMBER"] ?? "\(raw.id)")",
+            party: map["COMMON_COLUMNS_CONTRAGENT"] ?? "",
+            purpose: map["PAYMENT_PURPOSE"] ?? "",
+            account: map["COMMON_COLUMNS_CUSTOMER_ACCOUNT"],
+            destination: map["COMMON_COLUMNS_CONTRAGENT_ACCOUNT"],
+            amount: amountCents,
+            currency: "BYN",
+            incoming: false,
+            favorite: raw.isFavorite,
+            details: details
+        )
+    }
+
+    private static func loadBundledSeed() -> Snapshot {
+        if let url = Bundle.main.url(forResource: "SeedData", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(BundledSeedRoot.self, from: data) {
+            let clients = decoded.clients.map {
+                BankClientProfile(
+                    id: $0.id,
+                    name: $0.name,
+                    unp: $0.unp,
+                    opfShort: $0.type.nameShort,
+                    chiefName: $0.contacts.chiefName,
+                    chiefPhone: $0.contacts.chiefPhone,
+                    accounts: $0.accounts
+                )
+            }
+            let accounts = decoded.accounts.map {
+                Account(
+                    id: $0.accountNumber,
+                    clientId: $0.clientId,
+                    name: $0.name,
+                    currency: $0.currency.alphaCode,
+                    balance: cents($0.balance) ?? 0
+                )
+            }
+            var entriesByClient: [Int: [Entry]] = [:]
+            for (cidStr, rawDocs) in decoded.documentsByClient {
+                if let cid = Int(cidStr) {
+                    entriesByClient[cid] = rawDocs.map(convertRawDoc)
+                }
+            }
+            var cpsByClient: [Int: [CounterpartyRecord]] = [:]
+            for (cidStr, rawCps) in decoded.counterpartiesByClient {
+                if let cid = Int(cidStr) {
+                    cpsByClient[cid] = rawCps.map {
+                        CounterpartyRecord(
+                            counterpartyId: $0.counterparty_id,
+                            name: $0.name,
+                            unp: $0.unp,
+                            account: $0.account,
+                            bank: $0.bank,
+                            bic: $0.bic
+                        )
+                    }
+                }
+            }
+            return Snapshot(
+                selectedClientId: 2000000020,
+                clients: clients,
+                allAccounts: accounts,
+                entriesByClient: entriesByClient,
+                counterpartiesByClient: cpsByClient
+            )
+        }
+
+        // Minimal emergency fallback if SeedData.json not in bundle (e.g. unit test)
+        let fallbackClient = BankClientProfile(
+            id: 2000000020,
+            name: "Индивидуальный предприниматель Васин Александр Сергеевич",
+            unp: "791006979",
+            opfShort: "ИП",
+            chiefName: "Васин Анатолий Константинович",
+            chiefPhone: "375331214152",
+            accounts: ["BY02BPSB30121962750139330010"]
+        )
+        return Snapshot(
+            selectedClientId: 2000000020,
+            clients: [fallbackClient],
+            allAccounts: [
+                Account(id: "BY02BPSB30121962750139330010", clientId: 2000000020, name: "Основной счёт", currency: "BYN", balance: 2495000)
+            ],
+            entriesByClient: [2000000020: []],
+            counterpartiesByClient: [2000000020: []]
+        )
     }
 }

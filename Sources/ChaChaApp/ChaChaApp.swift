@@ -350,7 +350,10 @@ struct Workspace: View {
         } detail: {
             VStack(spacing: 0) {
                 HStack {
-                    Picker("Организация", selection: Binding(get: { model.bank.activeID }, set: model.chooseOrganization)) {
+                    Picker("Организация", selection: Binding(
+                        get: { model.bank.activeID },
+                        set: { id in model.chooseOrganization(id) }
+                    )) {
                         ForEach(model.bank.organizations) { org in Text(org.name).tag(org.id) }
                     }
                     .fixedSize()

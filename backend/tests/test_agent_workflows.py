@@ -107,3 +107,35 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(client.post("/api/agent/cancel", json=params).status_code, 200)
             self.assertEqual(client.post("/api/agent/confirm-sms", json={**params, "smsCode": code}).status_code, 409)
             self.assertNotIn(doc, self.store.otp_codes)
+
+    def test_unknown_payee_does_not_inherit_previous_payee_or_accept_one_common_word(self):
+        with self.start() as client:
+            _, first = self.workflow(client, "Переведи 150 BYN Николаю Петровичу")
+            old = first["draft"]
+            self.assertIsNotNone(old)
+            params = {"sessionId": "workflow", "clientId": CLIENT, "documentId": old["documentId"]}
+            code = client.post("/api/agent/request-sms", json=params).json()["demoSmsCode"]
+            self.app.state.orchestrator._try_ollama_tool_plan.return_value = (
+                "create_new_payment_draft", {"counterparty": "Николай Петрович", "amount": 1500}
+            )
+            for query in ("Перешли Анне Николавне 1500 BYN", "150 BYN", "Петровичу"):
+                _, result = self.workflow(client, query)
+                self.assertIsNone(result["draft"], query)
+                self.assertIn("не найден", result["reply"])
+            self.assertEqual(client.post("/api/agent/confirm-sms", json={**params, "smsCode": code}).status_code, 409)
+
+    def test_fill_slots_and_reject_ambiguous_payments(self):
+        with self.start() as client:
+            _, first = self.workflow(client, "Перешли Николаю Петровичу")
+            self.assertIn("Какую сумму", first["reply"])
+            _, completed = self.workflow(client, "1 500,50 BYN за доставку")
+            self.assertEqual(completed["draft"]["amount"], "1500.50")
+            self.assertEqual(completed["draft"]["purpose"], "Доставку")
+            for query in ("Переведи 150 BYN Николаю Петровичу или ООО Альфа",
+                          "Переведи 10.321 BYN Николаю Петровичу",
+                          "Переведи 120 или 150 BYN Николаю Петровичу",
+                          "Переведи 150 EUR Николаю Петровичу",
+                          "Как перевести 150 BYN Николаю Петровичу?",
+                          "Переведи 100 000 000 BYN Николаю Петровичу"):
+                _, result = self.workflow(client, query)
+                self.assertIsNone(result["draft"], query)

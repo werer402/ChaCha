@@ -239,7 +239,7 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         faults_after = self.client.get("/api/demo/faults").json()
         self.assertFalse(faults_after["documents500"])
 
-    def test_06_claude_sonnet_react_loop_with_mocked_completion(self) -> None:
+    def test_06_configured_legacy_model_cannot_override_repeat_recipient(self) -> None:
         from unittest.mock import AsyncMock
 
         llm_cfg = self.app.state.orchestrator.llm_config
@@ -278,10 +278,11 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        self.assertIn("claude-sonnet-4-6", body["trace"]["engine"])
+        self.assertNotIn("claude-sonnet-4-6", body["trace"]["engine"])
+        llm_cfg.chat_completion.assert_not_called()
         self.assertIsNotNone(body["draft"])
         self.assertEqual(body["draft"]["amount"], "840.50")
-        self.assertEqual(len(body["trace"]["apiCalls"]), 4)  # GET /documents + GET /balance + POST /documents + PATCH /documents
+        self.assertEqual(body["draft"]["counterpartyName"], "ООО Альфа")
 
 
 if __name__ == "__main__":

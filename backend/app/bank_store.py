@@ -457,6 +457,11 @@ class BankStore:
             self.template_drafts[key] = draft
             return draft
 
+    def list_template_drafts(self, client_id: int, session_id: str) -> list[TemplateDraft]:
+        with self._lock:
+            return [draft.model_copy(deep=True) for (cid, sid, _), draft in self.template_drafts.items()
+                    if cid == client_id and sid == session_id]
+
     def sign_document(
         self,
         client_id: int,

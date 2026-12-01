@@ -40,6 +40,27 @@ def create_agent_and_demo_router(
 ) -> APIRouter:
     router = APIRouter(tags=["AI Agent & Jury Controls"])
 
+    @router.get("/api/agent/workspace")
+    def agent_workspace(clientId: int, sessionId: str) -> dict:
+        profile = store.get_client(clientId)
+        documents = []
+        for doc in store.list_documents(clientId, limit=30):
+            fields = {a["enumName"]: a["value"] or "" for a in doc["attributes"]}
+            documents.append({
+                "id": doc["id"], "status": doc["status"]["name"],
+                "name": fields.get("COMMON_COLUMNS_CONTRAGENT") or "Платёжное поручение",
+                "amount": fields.get("COMMON_COLUMNS_AMOUNT", ""),
+                "date": fields.get("COMMON_COLUMNS_DOC_DATE", ""),
+                "purpose": fields.get("PAYMENT_PURPOSE", ""),
+            })
+        return {
+            "name": profile["name"],
+            "accounts": [store.get_balance(number) for number in profile.get("accounts", [])],
+            "documents": documents,
+            "counterparties": store.list_counterparties(clientId),
+            "templates": store.list_template_drafts(clientId, sessionId),
+        }
+
     @router.post("/api/agent/chat", response_model=AgentChatResponse)
     async def agent_chat(body: AgentChatRequest) -> AgentChatResponse:
         return await orchestrator.handle_chat(

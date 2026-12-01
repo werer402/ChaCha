@@ -86,8 +86,12 @@ func (a *serverAgent) request(path string, payload map[string]any) (*http.Respon
 	return nil, errors.New(remote.Detail)
 }
 
-func (a *serverAgent) stream(text string, onStep func(string)) (serverResult, error) {
-	resp, err := a.request("chat/stream", map[string]any{"message": text})
+func (a *serverAgent) stream(text string, onStep func(string), account ...string) (serverResult, error) {
+	payload := map[string]any{"message": text}
+	if len(account) > 0 && account[0] != "" {
+		payload["preferredAccount"] = account[0]
+	}
+	resp, err := a.request("chat/stream", payload)
 	if err != nil {
 		return serverResult{}, err
 	}
@@ -151,6 +155,15 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 	otp.Hide()
 	options := container.NewVBox()
 	status := wrapped("")
+	status.Hide()
+	setStatus := func(text string) {
+		status.SetText(text)
+		if text == "" {
+			status.Hide()
+		} else {
+			status.Show()
+		}
+	}
 	amount := tile(navy, 14, container.NewVBox(
 		display("К подтверждению", 15, tint), display(d.Amount+" "+d.Currency, 29, surface),
 		display(d.CounterpartyName, 20, surface)))
@@ -158,12 +171,13 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 	for _, row := range [][2]string{{"Документ", fmt.Sprintf("#%d", d.DocumentID)}, {"УНП", d.CounterpartyUnp},
 		{"Счёт получателя", d.CounterpartyAccount}, {"Банк получателя", d.CounterpartyBank + " · " + d.CounterpartyBic},
 		{"Счёт списания", d.CustomerAccount}, {"Назначение", d.Purpose}} {
-		rows.Add(container.NewVBox(title(row[0]), wrapped(row[1])))
+		rows.Add(container.NewBorder(nil, nil,
+			container.NewGridWrap(fyne.NewSize(170, 34), title(row[0])), nil, wrapped(row[1])))
 	}
-	body := container.NewBorder(amount, container.NewVBox(status, otp, options), nil, nil, container.NewVScroll(rows))
+	body := container.NewBorder(amount, container.NewVBox(status, otp, options), nil, nil, container.NewScroll(rows))
 	box := dialog.NewCustom("Платёжное поручение", "Закрыть", body, a.win)
 	if d.Status == "confirmed" || d.Status == "cancelled" {
-		status.SetText("Состояние: " + map[string]string{"confirmed": "Подтверждён", "cancelled": "Отменён"}[d.Status])
+		setStatus("Состояние: " + map[string]string{"confirmed": "Подтверждён", "cancelled": "Отменён"}[d.Status])
 		box.Resize(fyne.NewSize(630, 550))
 		box.Show()
 		return
@@ -173,7 +187,7 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 		for _, button := range buttons {
 			button.Disable()
 		}
-		status.SetText("Ожидаю ответ сервера…")
+		setStatus("Ожидаю ответ сервера…")
 		payload["documentId"] = d.DocumentID
 		go func() {
 			err := a.action(path, payload, result)
@@ -185,10 +199,10 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 					button.Enable()
 				}
 				if err != nil {
-					status.SetText(err.Error())
+					setStatus(err.Error())
 					return
 				}
-				status.SetText("")
+				setStatus("")
 				done()
 			})
 		}()
@@ -197,7 +211,7 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 	confirm := primary("Подписать кодом", func() {
 		code := strings.TrimSpace(otp.Text)
 		if len(code) != 6 || strings.ContainsFunc(code, func(r rune) bool { return r < '0' || r > '9' }) {
-			status.SetText("Введите шестизначный код.")
+			setStatus("Введите шестизначный код.")
 			return
 		}
 		run("confirm-sms", map[string]any{"smsCode": code}, &confirmation, func() {
@@ -219,9 +233,9 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 		var sms struct{ MaskedPhone, Message, DemoSmsCode string }
 		run("request-sms", map[string]any{}, &sms, func() {
 			if sms.DemoSmsCode != "" {
-				status.SetText("Тестовый код: " + sms.DemoSmsCode)
+				setStatus("Тестовый код: " + sms.DemoSmsCode)
 			} else {
-				status.SetText(sms.Message)
+				setStatus(sms.Message)
 			}
 			d.Status = "sms_sent"
 			otp.Show()
@@ -233,10 +247,10 @@ func (a *serverAgent) showPayment(d *serverDraft, message func(string, string)) 
 		options.Add(button)
 	}
 	if d.Status == "sms_sent" {
-		status.SetText("Код уже запрошен.")
+		setStatus("Код уже запрошен.")
 		otp.Show()
 		confirm.Show()
 	}
-	box.Resize(fyne.NewSize(630, 650))
+	box.Resize(fyne.NewSize(650, 645))
 	box.Show()
 }

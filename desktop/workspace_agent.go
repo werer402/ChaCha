@@ -47,6 +47,7 @@ func (a *serverAgent) workspace() (remoteWorkspace, error) {
 
 func (d *Desktop) resetServerWorkspace() {
 	d.remote = nil
+	d.serverAccount = ""
 	d.remoteErr = ""
 	d.remoteLoading = false
 	d.serverTemplates = nil
@@ -82,6 +83,7 @@ func readable(text string) string {
 
 func (d *Desktop) sendRemote(query string) {
 	server := d.server
+	account := d.serverAccount
 	d.prompt.SetText("")
 	d.message("Вы", query)
 	d.send.Disable()
@@ -97,7 +99,7 @@ func (d *Desktop) sendRemote(query string) {
 					d.scroll.ScrollToBottom()
 				}
 			})
-		})
+		}, account)
 		fyne.Do(func() {
 			if d.server != server || server.ctx.Err() != nil {
 				return
@@ -154,8 +156,21 @@ func (d *Desktop) serverPanel() fyne.CanvasObject {
 		body.Add(wrapped(d.remote.Name))
 		switch d.page {
 		case "Обзор", "Счета":
+			var accounts []string
 			for _, account := range d.remote.Accounts {
-				body.Add(panel(account.Balance+" BYN", account.AccountNumber))
+				accounts = append(accounts, account.AccountNumber)
+				body.Add(tile(navy, 12, container.NewVBox(display(account.Balance+" BYN", 24, surface),
+					display(account.AccountNumber, 13, tint))))
+			}
+			if len(accounts) > 0 {
+				selectAccount := widget.NewSelect(accounts, nil)
+				if slices.Contains(accounts, d.serverAccount) {
+					selectAccount.SetSelected(d.serverAccount)
+				} else {
+					selectAccount.SetSelectedIndex(0)
+				}
+				selectAccount.OnChanged = func(value string) { d.serverAccount = value }
+				body.Add(container.NewVBox(title("Счёт списания для ассистента"), selectAccount))
 			}
 		case "Документы":
 			views := make(map[string]serverTemplate, len(d.serverTemplates)+len(d.remote.Templates))

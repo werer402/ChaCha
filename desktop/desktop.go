@@ -43,6 +43,7 @@ type Desktop struct {
 	remote          *remoteWorkspace
 	remoteErr       string
 	remoteLoading   bool
+	serverAccount   string
 	showLocalBank   map[string]bool
 }
 
@@ -108,7 +109,7 @@ func (d *Desktop) content() fyne.CanvasObject {
 	d.workspace = widget.NewLabel("")
 	header := tile(surface, 14, container.NewBorder(nil, nil,
 		container.NewVBox(display("ChaCha", 26, accent), d.workspace),
-		container.NewHBox(container.NewGridWrap(fyne.NewSize(210, 38), org),
+		container.NewHBox(widget.NewLabel("Локальная организация"), container.NewGridWrap(fyne.NewSize(210, 38), org),
 			widget.NewButtonWithIcon("Настройки", theme.SettingsIcon(), d.editSettings)), nil))
 	d.status.SetText("Демонстрационная среда")
 	icons := []fyne.Resource{theme.HomeIcon(), theme.DocumentIcon(), theme.ComputerIcon(), theme.FolderIcon(),

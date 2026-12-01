@@ -1,0 +1,24 @@
+name: Verify macOS and iPhone
+
+on:
+  push:
+    branches: [audit-fixes]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app
+      - name: Test macOS and iOS banking logic
+        run: swift test
+      - name: Build native iPhone app for Simulator
+        run: |
+          xcodebuild -project iOS/ChaCha.xcodeproj -target ChaCha \
+            -configuration Debug -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build

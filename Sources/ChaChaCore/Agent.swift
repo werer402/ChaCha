@@ -38,7 +38,16 @@ public struct AgentReply {
 
 public enum Agent {
     private static let docPattern = #"(?i)(ПП|ЗА)-[0-9A-F]{4,8}"#
-    private static let amountPattern = #"(?<![\d.,])[+-]?\d+(?:[.,]\d+)?\s*(?:byn|руб(?:лей|ля)?|белорусских рублей)"#
+    private static let numberPattern = #"[+−-]?[0-9]+(?:[ \u00A0\u202F]+[0-9]+)*(?:[.,][0-9]+)?"#
+    private static let amountPattern = numberPattern + #"\s*(?:byn|руб(?:лей|ля)?|белорусских рублей)(?!\p{L})"#
+    private static let clarification = " — уточнение: "
+
+    public static func mergedQuery(_ input: String, pending: String, org: Organization) -> String {
+        guard !pending.isEmpty else { return input }
+        let direct = ruleIntent(input, org: org)
+        guard direct.op == .unknown || direct.op == .lookup else { return input }
+        return pending + clarification + input
+    }
 
     public static func ruleIntent(_ text: String, org: Organization) -> Intent {
         let query = text.lowercased()
@@ -69,23 +78,24 @@ public enum Agent {
         if has("баланс", "остат", "сколько денег", "сколько доступно") { return Intent(op: .balance) }
         let toCard = has("переведи", "перевести", "пополни", "пополнить") && has("карт")
         if toCard || has("оплати", "оплатить", "подготовь платёж", "подготовь платеж", "переведи поставщ") {
-            let account = org.accounts.first { account in
+            let references = referenceTokens(query)
+            let accounts = org.accounts.filter { account in
                 let stem = account.name.lowercased().split(separator: " ").first.map(String.init) ?? ""
-                return query.contains(account.last4) || query.contains(account.name.lowercased()) ||
+                return references.contains(account.last4) || query.contains(account.name.lowercased()) ||
                     (stem.count > 6 && query.contains(String(stem.dropLast(2))))
-            }?.name ?? ""
-            let card = org.cards.first { query.contains($0.last4) || query.contains($0.name.lowercased()) }?.last4 ?? ""
+            }
+            let numbered = org.cards.filter { references.contains($0.last4) }
+            let cards = numbered.isEmpty ? org.cards.filter { cardNameMention($0, in: query) } : numbered
+            let account = accounts.count == 1 ? accounts[0].name : (accounts.isEmpty ? "" : query)
+            let card = cards.count == 1 ? cards[0].last4 : (cards.isEmpty ? "" : query)
             let ignoredNumbers = org.accounts.map(\.last4) + org.cards.map(\.last4)
-            let chunks = query.components(separatedBy: " — уточнение: ")
+            let chunks = query.components(separatedBy: clarification)
             let amount = chunks.reversed().compactMap { part -> String? in
                 if let range = part.range(of: amountPattern, options: .regularExpression) {
-                    let matched = String(part[range])
-                    if let number = matched.range(of: #"[+-]?\d+(?:[.,]\d+)?"#, options: .regularExpression) {
-                        return String(matched[number])
-                    }
+                    return numberTokens(String(part[range])).first
                 }
-                let candidates = part.split { !$0.isNumber && !".,+-".contains($0) }.map(String.init)
-                return candidates.first { $0.first?.isNumber == true && !ignoredNumbers.contains($0) }
+                let candidates = numberTokens(part).filter { !ignoredNumbers.contains($0) }
+                return candidates.count == 1 ? candidates[0] : nil
             }.first ?? ""
             let purpose = chunks.first?.components(separatedBy: " за ").dropFirst().joined(separator: " за ") ?? ""
             return Intent(op: toCard ? .card : .payment, target: toCard ? card : party, account: account,
@@ -126,18 +136,31 @@ public enum Agent {
             let amount = match.amount > 0 ? "\n\(byn(match.amount)) · " : "\n"
             return AgentReply("\(match.id) · \(shortDate(match.date)) · \(match.recipient)\(amount)\(match.purpose)\nСтатус: «\(match.status.rawValue)». Источник: документы симулятора.", documentID: match.id)
         case .card, .payment:
-            let latest = query.components(separatedBy: " — уточнение: ").last ?? query
+            let latest = query.components(separatedBy: clarification).last ?? query
             guard !hasMatch(#"(^|\s)[−-]\s*\d"#, latest), let amount = try? parseAmount(intent.amount) else {
                 return AgentReply("Укажите положительную сумму в BYN. Например, 150,50 BYN.", clarify: true)
             }
-            let account = intent.account.isEmpty ? org.accounts.first : org.accounts.first {
-                equals($0.name, intent.account) || intent.account.contains($0.last4)
+            let accounts = org.accounts.filter {
+                equals($0.name, intent.account) || numberTokens(intent.account).contains($0.last4)
             }
+            let account = intent.account.isEmpty ? org.accounts.first : (accounts.count == 1 ? accounts[0] : nil)
             guard let account else { return AgentReply("Уточните счёт списания.", route: "accounts", clarify: true) }
             let targetID: String
             if intent.op == .card {
-                let card = org.cards.first { equals($0.name, intent.target) || intent.target.contains($0.last4) }
-                    ?? (org.cards.count == 1 && intent.target.isEmpty ? org.cards.first : nil)
+                let targets = numberTokens(intent.target)
+                let spoken = referenceTokens(query)
+                let spokenCards = org.cards.filter { spoken.contains($0.last4) }
+                let matches = org.cards.filter { card in
+                    let named = spokenCards.isEmpty && cardNameMention(card, in: query)
+                    return (equals(card.name, intent.target) && named) ||
+                        (targets.contains(card.last4) && (spoken.contains(card.last4) || named))
+                }
+                let known = org.cards.map(\.last4) + org.accounts.map(\.last4)
+                let hasUnknownReference = spoken.contains {
+                    $0.filter(\.isNumber).count >= 4 && !known.contains($0) && (try? parseAmount($0)) != amount
+                } || spokenCards.count > 1
+                let card = !hasUnknownReference && matches.count == 1 ? matches[0]
+                    : (!hasUnknownReference && org.cards.count == 1 && intent.target.isEmpty ? org.cards.first : nil)
                 guard let card else {
                     return AgentReply("Укажите бизнес-карту: " + org.cards.map { "\($0.name) •• \($0.last4)" }.joined(separator: ", "), clarify: true)
                 }
@@ -175,6 +198,23 @@ public enum Agent {
         case .help, .unknown:
             return AgentReply("Могу найти платёж, показать баланс и прогноз или подготовить перевод. Попробуйте «Покажи баланс» либо «Хватит ли денег до конца месяца?».", route: "help")
         }
+    }
+
+    private static let numberRegex = try! NSRegularExpression(pattern: numberPattern)
+
+    private static func referenceTokens(_ input: String) -> [String] {
+        numberTokens(input.replacingOccurrences(of: amountPattern, with: " ", options: [.regularExpression, .caseInsensitive]))
+    }
+
+    private static func numberTokens(_ input: String) -> [String] {
+        numberRegex.matches(in: input, range: NSRange(input.startIndex..., in: input)).compactMap {
+            Range($0.range, in: input).map { String(input[$0]) }
+        }
+    }
+
+    private static func cardNameMention(_ card: Card, in query: String) -> Bool {
+        let stem = card.name.lowercased().replacingOccurrences(of: "карта", with: "карт")
+        return query.lowercased().contains(stem)
     }
 
     private static func findParty(_ target: String, org: Organization) -> Counterparty? {

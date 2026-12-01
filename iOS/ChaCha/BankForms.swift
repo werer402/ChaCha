@@ -159,7 +159,7 @@ struct PaymentForm: View {
         guard validated, let party = recipients.first(where: { $0.id == receiver }), let value = cents(amount) else { return }
         review = Entry(title: kind.title, party: party.name, purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
                        account: account, destination: party.id, amount: value, currency: kind.currency,
-                       details: party.unp.map { ["УНП": $0] } ?? [:])
+                       details: party.unp.map { ["УНП": $0] } ?? [:], confirmationMethod: kind == .card ? .sms : .signature)
     }
 }
 
@@ -221,6 +221,8 @@ struct ReviewView: View {
     var completed: () -> Void = {}
     @State private var error: String?
     @State private var result: Status?
+    @State private var approval: Bank.Approval?
+    @State private var code = ""
 
     var body: some View {
         Form {
@@ -231,14 +233,33 @@ struct ReviewView: View {
                     Label(result.caption + " в симуляции", systemImage: "checkmark.circle")
                     Button("Готово") { dismiss() }
                 }
+            } else if let approval {
+                Section(approval.method == .sms ? "SMS-код" : "Тестовая ЭЦП") {
+                    if let demoCode = approval.code {
+                        Text("Код симулятора: \(demoCode). Действует две минуты.")
+                        SecureField("Введите шесть цифр", text: $code)
+                            .keyboardType(.numberPad)
+                            .textContentType(.oneTimeCode)
+                    } else {
+                        Text("Проверьте данные и подпишите документ тестовой ЭЦП.")
+                    }
+                    Button(approval.method == .sms ? "Подтвердить по SMS" : "Подписать тестовой ЭЦП") {
+                        submit(approval)
+                    }
+                    .disabled(approval.method == .sms && code.trimmingCharacters(in: .whitespacesAndNewlines).count != 6)
+                    Button("Вернуться к проверке") {
+                        bank.cancel(approval)
+                        self.approval = nil
+                        error = nil
+                    }
+                }
             } else {
                 Section {
-                    Button(entry.amount == nil ? "Подтвердить отправку" : "Подтвердить платёж") {
-                        do {
-                            try bank.confirm(entry)
-                            result = entry.amount == nil ? .processing : .executed
-                            completed()
-                        } catch { self.error = error.localizedDescription }
+                    Button(entry.method == .sms ? "Запросить SMS-код" : "Перейти к подписанию") {
+                        error = nil
+                        code = ""
+                        do { approval = try bank.beginConfirmation(for: entry) }
+                        catch { self.error = error.localizedDescription }
                     }
                     if canSaveDraft {
                         Button("Сохранить черновик") {
@@ -256,6 +277,28 @@ struct ReviewView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if result == nil { ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } } }
+        }
+        .onDisappear {
+            if let approval { bank.cancel(approval) }
+        }
+    }
+
+    private func submit(_ approval: Bank.Approval) {
+        error = nil
+        let proof: Bank.Credentials = approval.method == .sms
+            ? .sms(code.trimmingCharacters(in: .whitespacesAndNewlines)) : .demoSignature
+        do {
+            result = try bank.confirm(approval, with: proof)
+            self.approval = nil
+            completed()
+        } catch {
+            self.error = error.localizedDescription
+            if let paymentError = error as? Bank.PaymentError,
+               [.invalidApproval, .attemptsExhausted, .unavailable].contains(paymentError) {
+                bank.cancel(approval)
+                self.approval = nil
+                code = ""
+            }
         }
     }
 }

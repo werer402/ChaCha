@@ -213,8 +213,7 @@ final class WorkspaceModel {
         let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, !busy else { return }
         guard input.count <= 800 else { error = "Введите запрос до 800 символов."; return }
-        let history = context
-        let query = history.isEmpty ? input : "\(history) — уточнение: \(input)"
+        let query = Agent.mergedQuery(input, pending: context, org: org)
         let stamp = session
         prompt = ""
         context = ""

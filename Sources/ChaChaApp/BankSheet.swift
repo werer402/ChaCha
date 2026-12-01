@@ -158,6 +158,9 @@ struct BankSheet: View {
             }
             HStack {
                 Button("Печатная форма") { printDocument(doc) }
+                if doc.status == .accepted {
+                    Button("Обновить статус") { model.bank.refresh() }
+                }
                 if saved {
                     Button(doc.favorite ? "Убрать из избранного" : "В избранное") { model.bank.toggleFavorite(doc.id) }
                     Button(doc.priority ? "Снять приоритет" : "Приоритет") { model.bank.togglePriority(doc.id) }

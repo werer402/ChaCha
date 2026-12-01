@@ -1,8 +1,10 @@
-# ChaCha для macOS
+# ChaCha
 
 Нативное SwiftUI-приложение с симулятором бизнес-банка и локальным AI-помощником для ИП и юрлиц. ChaCha открывается в собственном окне macOS. Браузер нужен только для переходов по внешним ссылкам.
 
-## Запуск
+Для iPhone в каталоге `iOS` есть отдельный проект Xcode. Он запускает мобильный симулятор с платежами, документами и заявками. Инструкция для iPhone находится в [iOS/README.md](iOS/README.md). Локальные модели и микрофон используются в версии для macOS.
+
+## Запуск macOS
 
 1. Скачайте `ChaCha-macOS.zip` из [релизов](https://github.com/werer402/ChaCha/releases) и распакуйте архив.
 2. Откройте `ChaCha.app` на macOS 14 или новее. Сборка содержит версии для Apple Silicon и Intel. Демонстрационная сборка подписана ad hoc и не нотарифицирована Apple. При необходимости соберите её локально по командам ниже.
@@ -32,6 +34,6 @@ open dist/ChaCha.app
 
 ## Ветки
 
-- `main` — нативная версия SwiftUI.
+- `main` — нативные демо macOS и iPhone.
 - [swift-native](https://github.com/werer402/ChaCha/tree/swift-native) — отдельная ветка нативной версии.
 - [web-demo](https://github.com/werer402/ChaCha/tree/web-demo) — предыдущая Go/веб-версия и её инструкции. [Windows x64 ZIP](https://github.com/werer402/ChaCha/releases/download/demo-04fe472/ChaCha-Windows-x64.zip) остаётся доступен.

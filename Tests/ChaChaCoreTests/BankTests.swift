@@ -76,4 +76,27 @@ final class BankTests: XCTestCase {
             XCTAssertEqual($0 as? BankError, .insufficient(265_000))
         }
     }
+
+    func testGroupedAmountsAndCardReferencesAreReadWithoutTruncation() throws {
+        var bank = Bank()
+        let input = "Переведи 1 500,50 BYN на бизнес-карту 4242"
+        let loaded = try Agent.respond(Agent.ruleIntent(input, org: bank.active), query: input, bank: &bank, permitsSearch: false)
+        XCTAssertEqual(bank.document(try XCTUnwrap(loaded.documentID))?.amount, 150_050)
+        for ambiguous in ["Переведи 1 50 BYN на карту 4242", "Переведи 150 BYN на карту 12344242",
+                          "Переведи 150 BYN на карту 4242 или 7210"] {
+            let rule = try Agent.respond(Agent.ruleIntent(ambiguous, org: bank.active), query: ambiguous, bank: &bank, permitsSearch: false)
+            XCTAssertNil(rule.documentID)
+        }
+        let query = "Переведи 150 BYN на карту 1234 4242"
+        let model = try Agent.respond(Intent(op: .card, target: "4242", amount: "150"),
+                                      query: query, bank: &bank, permitsSearch: false)
+        XCTAssertNil(model.documentID)
+    }
+
+    func testNewCommandReplacesPendingClarification() {
+        let bank = Bank()
+        let pending = "Повтори последний платёж"
+        XCTAssertEqual(Agent.mergedQuery("Покажи баланс", pending: pending, org: bank.active), "Покажи баланс")
+        XCTAssertTrue(Agent.mergedQuery("ПакПром", pending: pending, org: bank.active).contains(pending))
+    }
 }

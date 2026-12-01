@@ -1,5 +1,7 @@
 import Foundation
+#if os(iOS)
 import Observation
+#endif
 
 enum Status: String, CaseIterable, Codable, Identifiable {
     case executed = "Исполненные", pending = "На подпись", signed = "Подписанные"
@@ -29,7 +31,11 @@ struct Account: Identifiable, Codable {
     var balance: Int
 }
 
-struct Entry: Identifiable, Codable {
+enum ConfirmationMethod: String, Codable {
+    case sms, signature
+}
+
+struct Entry: Identifiable, Codable, Equatable {
     var id = UUID()
     var date = Date()
     var status: Status = .draft
@@ -43,6 +49,11 @@ struct Entry: Identifiable, Codable {
     var incoming = false
     var favorite = false
     var details: [String: String] = [:]
+    var confirmationMethod: ConfirmationMethod? = nil
+
+    var method: ConfirmationMethod {
+        confirmationMethod ?? (title == "Перевод на карту" ? .sms : .signature)
+    }
 }
 
 enum Period: String, CaseIterable, Identifiable {
@@ -100,11 +111,12 @@ struct Filters {
 }
 
 func cents(_ input: String) -> Int? {
-    let value = input.filter { !$0.isWhitespace }.replacingOccurrences(of: ",", with: ".")
-    guard value.range(of: #"^[0-9]{1,9}(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil
-    else { return nil }
+    let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pattern = #"^(?:[0-9]+|[0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+)([.,][0-9]{1,2})?$"#
+    guard raw.range(of: pattern, options: .regularExpression) != nil else { return nil }
+    let value = raw.filter { !$0.isWhitespace }.replacingOccurrences(of: ",", with: ".")
     let parts = value.split(separator: ".")
-    guard let whole = Int(parts[0]) else { return nil }
+    guard parts[0].count <= 9, let whole = Int(parts[0]) else { return nil }
     let fraction = parts.count == 2 ? parts[1] : ""
     return whole * 100 + (Int(fraction) ?? 0) * (fraction.count == 1 ? 10 : 1)
 }
@@ -121,7 +133,10 @@ struct HistoryEvent: Identifiable, Codable {
     var action: String
 }
 
-@Observable final class Bank {
+#if os(iOS)
+@Observable
+#endif
+final class Bank {
     private struct Snapshot: Codable {
         var accounts: [Account]
         var entries: [Entry]
@@ -132,6 +147,7 @@ struct HistoryEvent: Identifiable, Codable {
     private let defaults: UserDefaults
     private let key = "ChaCha.iOS.bank.v1"
     private var snapshot: Snapshot
+    private var approvals: [UUID: PendingApproval] = [:]
     var accounts: [Account] { snapshot.accounts }
     var entries: [Entry] { snapshot.entries }
     var journal: [HistoryEvent] { snapshot.journal }
@@ -141,7 +157,7 @@ struct HistoryEvent: Identifiable, Codable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: key), let stored = try? JSONDecoder().decode(Snapshot.self, from: data) {
+        if let data = defaults.data(forKey: key), let stored = try? JSONDecoder().decode(Snapshot.self, from: data), !stored.accounts.isEmpty {
             snapshot = stored
         } else {
             snapshot = Self.seed()
@@ -191,56 +207,139 @@ struct HistoryEvent: Identifiable, Codable {
     }
 
     func saveDraft(_ entry: Entry) {
-        guard !entries.contains(where: { $0.id == entry.id }) else { return }
+        guard entry.status == .draft, !entries.contains(where: { $0.id == entry.id }) else { return }
         snapshot.entries.insert(entry, at: 0)
         record("Сохранён черновик · \(entry.title)")
     }
 
-    enum PaymentError: LocalizedError {
-        case unavailable, incomplete, insufficient, sameAccount
+    struct Approval {
+        let id: UUID
+        let method: ConfirmationMethod
+        let code: String?
+        let expires: Date
+    }
+
+    enum Credentials {
+        case sms(String), demoSignature
+    }
+
+    private struct PendingApproval {
+        let approval: Approval
+        let entry: Entry
+        var attempts = 0
+    }
+
+    enum PaymentError: LocalizedError, Equatable {
+        case unavailable, incomplete, insufficient, sameAccount, invalidApproval
+        case wrongMethod, wrongCode(Int), attemptsExhausted
+
         var errorDescription: String? {
             switch self {
-            case .unavailable: "Документ уже обработан."
+            case .unavailable: "Документ изменился или уже обработан."
             case .incomplete: "Проверьте реквизиты платежа."
             case .insufficient: "Недостаточно средств на счёте."
             case .sameAccount: "Выберите разные счета в одной валюте."
+            case .invalidApproval: "Подтверждение устарело. Запросите новое."
+            case .wrongMethod: "Выберите способ подтверждения, указанный для документа."
+            case .wrongCode(let left): "Неверный код. Осталось попыток: \(left)."
+            case .attemptsExhausted: "Три неверные попытки. Запросите новый SMS-код."
             }
         }
     }
 
-    func confirm(_ entry: Entry) throws {
-        let index = entries.firstIndex(where: { $0.id == entry.id })
-        if let index, ![Status.draft, .pending].contains(entries[index].status) { throw PaymentError.unavailable }
+    func beginConfirmation(for entry: Entry, now: Date = .now) throws -> Approval {
+        _ = try reviewed(entry)
+        _ = try paymentDetails(for: entry)
+        approvals = approvals.filter { $0.value.approval.expires > now && $0.value.entry.id != entry.id }
+        let code = entry.method == .sms ? String(format: "%06d", Int.random(in: 0..<1_000_000)) : nil
+        let approval = Approval(id: UUID(), method: entry.method, code: code, expires: now.addingTimeInterval(120))
+        approvals[approval.id] = PendingApproval(approval: approval, entry: entry)
+        return approval
+    }
+
+    func cancel(_ approval: Approval) {
+        approvals.removeValue(forKey: approval.id)
+    }
+
+    @discardableResult
+    func confirm(_ approval: Approval, with credentials: Credentials, now: Date = .now) throws -> Status {
+        guard var pending = approvals[approval.id] else { throw PaymentError.invalidApproval }
+        guard pending.approval.expires > now else {
+            cancel(approval)
+            throw PaymentError.invalidApproval
+        }
+        switch (pending.approval.method, credentials) {
+        case (.signature, .demoSignature): break
+        case (.sms, .sms(let code)) where code == pending.approval.code: break
+        case (.sms, .sms):
+            pending.attempts += 1
+            if pending.attempts >= 3 {
+                cancel(approval)
+                throw PaymentError.attemptsExhausted
+            }
+            approvals[approval.id] = pending
+            throw PaymentError.wrongCode(3 - pending.attempts)
+        default: throw PaymentError.wrongMethod
+        }
+
+        let entry = pending.entry
+        let index = try reviewed(entry)
+        let payment = try paymentDetails(for: entry)
         var result = entry
         if let index { result.favorite = entries[index].favorite }
-        result.date = .now
-        if let amount = entry.amount {
-            guard amount > 0, let source = accounts.firstIndex(where: { $0.id == entry.account }),
-                  let destination = entry.destination, !destination.isEmpty, entry.currency == accounts[source].currency,
-                  !entry.purpose.isEmpty, !entry.incoming else { throw PaymentError.incomplete }
-            guard accounts[source].balance >= amount else { throw PaymentError.insufficient }
-            let target = accounts.firstIndex(where: { $0.id == destination })
-            if let target, target == source || accounts[target].currency != accounts[source].currency {
-                throw PaymentError.sameAccount
-            }
-            snapshot.accounts[source].balance -= amount
+        result.date = now
+        if let payment {
+            snapshot.accounts[payment.source].balance -= payment.amount
             result.status = .executed
-            if let target {
-                snapshot.accounts[target].balance += amount
+            if let target = payment.target {
+                snapshot.accounts[target].balance += payment.amount
                 var receipt = result
                 receipt.id = UUID()
-                receipt.account = destination
+                receipt.account = entry.destination
                 receipt.destination = entry.account
                 receipt.incoming = true
                 receipt.title = "Перевод со своего счёта"
-                receipt.party = accounts[source].name
+                receipt.party = accounts[payment.source].name
                 snapshot.entries.append(receipt)
             }
         } else {
             result.status = .processing
         }
         if let index { snapshot.entries[index] = result } else { snapshot.entries.insert(result, at: 0) }
-        record("Подтверждена отправка · \(result.title)")
+        cancel(approval)
+        record("Подтверждена отправка · \(result.title) · \(entry.method == .sms ? "SMS" : "ЭЦП")", now: now)
+        return result.status
+    }
+
+    private func reviewed(_ entry: Entry) throws -> Int? {
+        guard [.draft, .pending].contains(entry.status) else { throw PaymentError.unavailable }
+        guard let index = entries.firstIndex(where: { $0.id == entry.id }) else {
+            guard entry.status == .draft else { throw PaymentError.unavailable }
+            return nil
+        }
+        var actual = entries[index]
+        actual.favorite = entry.favorite
+        guard actual == entry else { throw PaymentError.unavailable }
+        return index
+    }
+
+    private func paymentDetails(for entry: Entry) throws -> (amount: Int, source: Int, target: Int?)? {
+        guard entry.amount != nil || entry.currency != nil || entry.destination != nil || entry.method == .sms else {
+            return nil
+        }
+        guard let amount = entry.amount, amount > 0,
+              let source = accounts.firstIndex(where: { $0.id == entry.account }),
+              let destination = entry.destination, !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              entry.currency == accounts[source].currency,
+              !entry.purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !entry.incoming else {
+            throw PaymentError.incomplete
+        }
+        guard accounts[source].balance >= amount else { throw PaymentError.insufficient }
+        let target = accounts.firstIndex(where: { $0.id == destination })
+        if let target, target == source || accounts[target].currency != accounts[source].currency {
+            throw PaymentError.sameAccount
+        }
+        return (amount, source, target)
     }
 
     func sendDemoMessage(_ message: String) {
@@ -248,12 +347,35 @@ struct HistoryEvent: Identifiable, Codable {
         record("Сохранено сообщение")
     }
 
-    private func record(_ action: String) {
-        snapshot.journal.insert(HistoryEvent(action: action), at: 0)
+    private func record(_ action: String, now: Date = .now) {
+        snapshot.journal.insert(HistoryEvent(date: now, action: action), at: 0)
         persist()
     }
 
     private func persist() {
         if let encoded = try? JSONEncoder().encode(snapshot) { defaults.set(encoded, forKey: key) }
+    }
+}
+
+enum StatementCSV {
+    static func render(_ entries: [Entry], calendar: Calendar = .current) -> String {
+        let rows = entries.map { entry in
+            let fields = calendar.dateComponents([.year, .month, .day], from: entry.date)
+            let date = String(format: "%04d-%02d-%02d", fields.year ?? 0, fields.month ?? 0, fields.day ?? 0)
+            let amount = entry.amount.map {
+                let value = $0.magnitude
+                let prefix = entry.incoming ? "" : "-"
+                return "\(prefix)\(value / 100),\(String(format: "%02d", Int(value % 100)))"
+            } ?? ""
+            return [quoted(date), quoted(entry.party, asText: true), quoted(amount),
+                    quoted(entry.currency ?? "", asText: true), quoted(entry.purpose, asText: true)].joined(separator: ";")
+        }
+        return (["Дата;Контрагент;Сумма;Валюта;Назначение"] + rows).joined(separator: "\n")
+    }
+
+    private static func quoted(_ field: String, asText: Bool = false) -> String {
+        let start = field.trimmingCharacters(in: .whitespacesAndNewlines).first
+        let guarded = asText && start.map { "=+-@".contains($0) } == true ? "'" + field : field
+        return "\"" + guarded.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }

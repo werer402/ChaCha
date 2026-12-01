@@ -273,6 +273,7 @@ struct DocumentsView: View {
             }
         }
         .onChange(of: status) { _, _ in selection = [] }
+        .onChange(of: documents.map(\.id)) { _, visible in selection.formIntersection(Set(visible)) }
         .onChange(of: pendingOnly, initial: true) { _, value in
             if value {
                 status = .pending
@@ -357,17 +358,7 @@ struct StatementView: View {
         return bank.operations(account: account.id, filters: filters)
     }
 
-    private var statement: String {
-        (["Дата;Контрагент;Сумма;Валюта;Назначение"] + items.map { entry in
-            let sign = entry.incoming ? "" : "-"
-            let date = entry.date.formatted(.iso8601.year().month().day().dateSeparator(.dash))
-            let values = [date, entry.party, sign + money(entry.amount ?? 0, "").trimmingCharacters(in: .whitespaces), entry.currency ?? "", entry.purpose]
-            return values.map { field in
-                let guarded = field.trimmingCharacters(in: .whitespaces).first.map { "=+@".contains($0) } == true ? "'" + field : field
-                return "\"" + guarded.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            }.joined(separator: ";")
-        }).joined(separator: "\n")
-    }
+    private var statement: String { StatementCSV.render(items) }
 
     var body: some View {
         Form {

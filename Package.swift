@@ -8,6 +8,9 @@ let package = Package(
     targets: [
         .target(name: "ChaChaCore"),
         .executableTarget(name: "ChaChaApp", dependencies: ["ChaChaCore"]),
-        .testTarget(name: "ChaChaCoreTests", dependencies: ["ChaChaCore"])
+        .testTarget(name: "ChaChaCoreTests", dependencies: ["ChaChaCore"]),
+        .target(name: "ChaChaMobileCore", path: "iOS/ChaCha",
+                exclude: ["BankForms.swift", "ChaChaApp.swift", "Services.swift"], sources: ["Bank.swift"]),
+        .testTarget(name: "ChaChaMobileCoreTests", dependencies: ["ChaChaMobileCore"])
     ]
 )

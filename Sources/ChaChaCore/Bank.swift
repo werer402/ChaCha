@@ -9,13 +9,12 @@ public func byn(_ amount: MinorUnits) -> String {
 }
 
 public func parseAmount(_ value: String) throws -> MinorUnits {
-    let text = value.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+    let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pattern = #"^(?:[0-9]+|[0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+)([.,][0-9]{1,2})?$"#
+    guard raw.range(of: pattern, options: .regularExpression) != nil else { throw BankError.invalidAmount }
+    let text = raw.filter { !$0.isWhitespace }.replacingOccurrences(of: ",", with: ".")
     let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-    let digits = CharacterSet(charactersIn: "0123456789")
-    guard (1...2).contains(parts.count),
-          parts.allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(digits.contains) }),
-          let whole = Int64(parts[0]), whole <= 10_000_000,
-          parts.count == 1 || parts[1].count <= 2 else { throw BankError.invalidAmount }
+    guard let whole = Int64(parts[0]), whole <= 10_000_000 else { throw BankError.invalidAmount }
 
     var minor = whole * 100
     if parts.count == 2, let cents = Int64(parts[1]) {

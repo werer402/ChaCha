@@ -1,6 +1,8 @@
 """Pydantic v2 models for Mock Bank API, Agent API, Audit Log, and Demo Controls."""
 from __future__ import annotations
 
+import datetime as dt
+
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
@@ -140,6 +142,95 @@ class PlanStep(BaseModel):
     status: Literal["pending", "running", "done", "warning", "error"] = "done"
 
 
+class FinancePoint(BaseModel):
+    label: str
+    series: str
+    value: str
+    date: str | None = None
+
+
+class FinanceChart(BaseModel):
+    kind: Literal["forecast", "movement", "expenses"]
+    title: str
+    subtitle: str
+    points: list[FinancePoint]
+
+
+class FinanceAccount(BaseModel):
+    account: str
+    balance: str
+    currency: str
+
+
+class FinanceEvent(BaseModel):
+    date: str
+    title: str
+    category: str
+    account: str
+    amount: str
+    kind: str
+    balanceAfter: str | None = None
+
+
+class FinanceOverview(BaseModel):
+    asOf: dt.date
+    end: dt.date
+    historyStart: dt.date
+    historyEnd: dt.date
+    accounts: list[FinanceAccount]
+    available: str
+    projected: str | None = None
+    stressProjected: str | None = None
+    expectedIn: str | None = None
+    expectedOut: str | None = None
+    minimum: str | None = None
+    minimumDate: str | None = None
+    firstDeficit: str | None = None
+    reserve: str | None = None
+    freeAfterReserve: str | None = None
+    historicIn: str = "0.00"
+    historicOut: str = "0.00"
+    historyCount: int = 0
+    events: list[FinanceEvent] = Field(default_factory=list)
+    charts: list[FinanceChart] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+    accountRisks: list[str] = Field(default_factory=list)
+
+
+class PayrollTotals(BaseModel):
+    gross: str
+    incomeTax: str
+    employeeContribution: str
+    employerContribution: str
+    net: str
+    taxes: str
+    employerCost: str
+
+
+class PayrollEmployee(PayrollTotals):
+    id: int
+    name: str
+    role: str
+    account: str
+    bank: str
+    bic: str
+    status: str | None = None
+
+
+class PayrollPreview(PayrollTotals):
+    period: str
+    account: str
+    currency: str
+    paymentDate: str
+    taxDate: str
+    purpose: str
+    employees: list[PayrollEmployee]
+    rates: dict[str, str]
+    available: str
+    documentId: int | None = None
+    paidDocumentId: int | None = None
+
+
 class AgentChatRequest(BaseModel):
     sessionId: str
     clientId: int
@@ -157,6 +248,9 @@ class AgentChatResponse(BaseModel):
     footnote: str | None = None
     draft: AgentDraftCard | None = None
     repeatPrompt: str | None = None
+    charts: list[FinanceChart] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    payroll: PayrollPreview | None = None
     templateDrafts: list[TemplateDraft] = Field(default_factory=list)
     trace: ExecutionTrace
     tag: str = "Диалог"

@@ -123,6 +123,9 @@ struct RemoteAgentChatResponse: Codable {
     var draft: RemoteAgentDraftCard?
     var repeatPrompt: String?
     var templateDrafts: [RemoteTemplateDraft]?
+    var charts: [FinanceChart]?
+    var suggestions: [String]?
+    var payroll: PayrollPreview?
     var trace: RemoteExecutionTrace
     var tag: String
     var tagStyle: String
@@ -370,6 +373,39 @@ final class BackendClient {
         throw BackendError.serverError(502, "Соединение прервалось до результата")
     }
 
+    func financeOverview(clientId: Int, days: Int, account: String?) async throws -> FinanceOverview {
+        try await fetchFinance("/api/agent/analysis", items: [
+            URLQueryItem(name: "clientId", value: String(clientId)),
+            URLQueryItem(name: "days", value: String(days)),
+            URLQueryItem(name: "account", value: account),
+        ])
+    }
+
+    func payroll(clientId: Int, period: String, account: String?, sessionId: String? = nil) async throws -> PayrollPreview {
+        try await fetchFinance("/api/agent/payroll", items: [
+            URLQueryItem(name: "clientId", value: String(clientId)),
+            URLQueryItem(name: "period", value: period),
+            URLQueryItem(name: "account", value: account),
+            URLQueryItem(name: "sessionId", value: sessionId),
+        ], method: sessionId == nil ? "GET" : "POST")
+    }
+
+    private func fetchFinance<T: Decodable>(_ path: String, items: [URLQueryItem], method: String = "GET") async throws -> T {
+        guard var components = URLComponents(url: try makeURL(path), resolvingAgainstBaseURL: false) else {
+            throw BackendError.invalidURL
+        }
+        components.queryItems = items.filter { $0.value != nil }
+        guard let url = components.url else { throw BackendError.invalidURL }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = method
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw BackendError.invalidURL }
+        guard http.statusCode == 200 else {
+            throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
     func requestSms(sessionId: String, clientId: Int, documentId: Int) async throws -> RemoteSmsResponse {
         var req = URLRequest(url: try makeURL("/api/agent/request-sms"))
         req.httpMethod = "POST"
@@ -422,7 +458,11 @@ final class BackendClient {
             "clientId": clientId,
             "documentId": documentId,
         ])
-        _ = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw BackendError.invalidURL }
+        guard http.statusCode == 200 else {
+            throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
+        }
     }
 
     func fetchBalance(iban: String) async throws -> String {

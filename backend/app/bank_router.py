@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from .audit import AuditLogger
+from .finance_data import bank_today
 from .bank_store import BankApiError, BankStore
 from .schemas import (
     CreateDocumentRequest,
@@ -112,6 +113,39 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         )
         return bal
 
+    @router.get("/clients/{id}/finance-activity")
+    def get_finance_activity(id: int, asOf: dt.date, start: dt.date, end: dt.date, headers: BankHeaders = Depends()) -> dict:
+        if not dt.timedelta(0) <= end - start <= dt.timedelta(days=220) or not start <= asOf <= end:
+            raise BankApiError(422, "Unprocessable Entity", "Укажите диапазон анализа до 220 дней, включающий дату расчёта.")
+        activity = store.finance_activity(id, asOf, start, end)
+        audit.log("API_CALL", f"Прочитан календарь движения средств ({len(activity['events'])} событий)",
+                  client_id=id, session_id=headers.session_id, request_id=headers.request_id,
+                  method="GET", endpoint=f"/api/v1/clients/{id}/finance-activity", status_code=200)
+        return activity
+
+    @router.get("/clients/{id}/payroll")
+    def get_payroll(id: int, period: dt.date, account: str | None = None, headers: BankHeaders = Depends()) -> dict:
+        if period.day != 1:
+            raise BankApiError(422, "Unprocessable Entity", "Укажите первый день расчётного месяца.")
+        data = store.preview_payroll(id, period, account)
+        audit.log("API_CALL", "Прочитана зарплатная ведомость", client_id=id, session_id=headers.session_id,
+                  request_id=headers.request_id, method="GET", endpoint=f"/api/v1/clients/{id}/payroll", status_code=200)
+        return data
+
+    @router.post("/clients/{id}/payroll")
+    def create_payroll(id: int, period: dt.date, account: str | None = None, headers: BankHeaders = Depends()) -> dict:
+        if period.day != 1:
+            raise BankApiError(422, "Unprocessable Entity", "Укажите первый день расчётного месяца.")
+        if not headers.session_id:
+            raise BankApiError(400, "Bad Request", "Для подготовки ведомости нужна сессия.")
+        data = store.prepare_payroll(id, headers.session_id, period, account, bank_today())
+        if data.get("documentId"):
+            audit.log("PAYROLL_DRAFT_READY", "Зарплатная ведомость готова к проверке", client_id=id,
+                      session_id=headers.session_id, request_id=headers.request_id, method="POST",
+                      endpoint=f"/api/v1/clients/{id}/payroll", status_code=200,
+                      details={key: data[key] for key in ("documentId", "period", "net", "account")})
+        return data
+
     @router.get("/clients/{id}/counterparties")
     def get_counterparties(
         id: Annotated[int, Path(ge=1)],
@@ -199,6 +233,8 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         headers: BankHeaders = Depends(),
     ) -> JSONResponse:
         t0 = time.perf_counter()
+        if body.docType == "PAYROLL_REGISTRY":
+            raise BankApiError(422, "Unprocessable Entity", "Создайте ведомость через зарплатный раздел.")
         idem_key = _validate_uuid(x_idempotency_key, "X-Idempotency-Key")
         scope = f"create_doc:{id}"
         payload_dict = body.model_dump()
@@ -283,7 +319,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
     ) -> RequestSmsResponse:
         t0 = time.perf_counter()
         destination = sms.destination(id)
-        rec = store.request_sms_otp(id, documentId, phone=destination, reject_active=bool(destination))
+        rec = store.request_sms_otp(id, documentId, phone=destination, reject_active=bool(destination), session_id=headers.session_id)
         if destination:
             try:
                 sms.send(destination, documentId, rec.code)
@@ -322,7 +358,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
     ) -> JSONResponse:
         t0 = time.perf_counter()
         idem_key = _validate_uuid(x_idempotency_key, "X-Idempotency-Key")
-        scope = f"sign_doc:{id}:{documentId}"
+        scope = f"sign_doc:{id}:{documentId}:{headers.session_id}"
         payload_dict = body.model_dump()
 
         cached = store.check_idempotency(scope, idem_key, payload_dict)
@@ -336,6 +372,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
             sign_type=body.signType,
             signature=body.signature,
             certificate_serial=body.certificateSerial,
+            session_id=headers.session_id,
         )
         store.save_idempotency(scope, idem_key, payload_dict, 200, signed)
 

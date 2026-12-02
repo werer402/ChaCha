@@ -54,6 +54,9 @@ struct ChatMessage: Identifiable, Codable {
     var steps: [String] = []
     var draft: ChatPaymentDraft? = nil
     var templates: [RemoteTemplateDraft]? = nil
+    var charts: [FinanceChart]? = nil
+    var suggestions: [String]? = nil
+    var payroll: PayrollPreview? = nil
     var repeatPrompt: String? = nil
     var trace: RemoteExecutionTrace? = nil
     var footnote: String? = nil
@@ -249,11 +252,11 @@ struct SmsBannerNotification: Identifiable, Equatable {
 // MARK: - Agent Chat Store (Backend + Full Local Guarded Fallback)
 
 enum AgentRunSheet: Identifiable {
-    case payment(UUID), documents(UUID)
+    case payment(UUID), documents(UUID), payroll(UUID)
 
     var id: UUID {
         switch self {
-        case .payment(let id), .documents(let id): id
+        case .payment(let id), .documents(let id), .payroll(let id): id
         }
     }
 }
@@ -315,7 +318,7 @@ enum AgentRunSheet: Identifiable {
     }
 
     @MainActor
-    func send(_ rawText: String, bank: Bank) async {
+    func send(_ rawText: String, bank: Bank, requiresServer: Bool = false) async {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
 
@@ -393,6 +396,9 @@ enum AgentRunSheet: Identifiable {
                     steps: remote.steps,
                     draft: draftModel,
                     templates: remote.templateDrafts,
+                    charts: remote.charts,
+                    suggestions: remote.suggestions,
+                    payroll: remote.payroll,
                     repeatPrompt: remote.repeatPrompt,
                     trace: remote.trace,
                     footnote: remote.footnote
@@ -409,6 +415,7 @@ enum AgentRunSheet: Identifiable {
                     if activeThreadID == sessionUUID {
                         if draftModel != nil { presentedRun = .payment(message.id) }
                         if !(message.templates ?? []).isEmpty { presentedRun = .documents(message.id) }
+                        if message.payroll?.documentId != nil { presentedRun = .payroll(message.id) }
                     }
                 }
                 threads[curIdx].tag = remote.tag
@@ -420,8 +427,15 @@ enum AgentRunSheet: Identifiable {
             persist()
             return
         } catch {
-            // Seamless fallback when laptop server is offline
             bank.isBackendConnected = false
+            let financialWords = #"график|диаграм|зарплат|налог|прогноз|разрыв|стратеги|движение денег|анализ|расход.*категори"#
+            if (requiresServer || text.range(of: financialWords, options: [.regularExpression, .caseInsensitive]) != nil),
+               let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
+                threads[index].messages.append(ChatMessage(role: .agent,
+                    text: "Не удалось получить данные с сервера ноутбука. \(error.localizedDescription) Проверьте подключение и повторите запрос."))
+                persist()
+                return
+            }
         }
 
         // Local security bypass & natural gibberish/off-topic check before touching direct LLM or local router
@@ -468,6 +482,17 @@ enum AgentRunSheet: Identifiable {
             promoteThread(at: curIdx)
             persist()
         }
+    }
+
+    func resolvePayroll(documentId: Int, in threadId: UUID, accepted: Bool) {
+        guard let index = threads.firstIndex(where: { $0.id == threadId }) else { return }
+        for item in threads[index].messages.indices where threads[index].messages[item].payroll?.documentId == documentId {
+            threads[index].messages[item].payroll?.documentId = nil
+            if accepted { threads[index].messages[item].payroll?.paidDocumentId = documentId }
+        }
+        let status = accepted ? "Ведомость №\(documentId) принята банком." : "Ведомость №\(documentId) отменена."
+        threads[index].messages.append(ChatMessage(role: .agent, text: status))
+        persist()
     }
 
     @MainActor
@@ -574,6 +599,7 @@ enum AgentRunSheet: Identifiable {
                     )
                 )
                 activeSmsBanner = nil
+                bank.financeRevision += 1
                 await bank.refreshActiveClientFromBackend()
                 persist()
                 return
@@ -1669,6 +1695,7 @@ struct AgentChatView: View {
     @Bindable var store: AgentChatStore
     let openHistory: () -> Void
     let openHome: () -> Void
+    var analysisMode = false
 
     @State private var input = ""
     @State private var otpInputs: [UUID: String] = [:]
@@ -1713,41 +1740,60 @@ struct AgentChatView: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.activeSmsBanner)
         .sheet(item: $store.presentedRun) { presented in
-            NavigationStack {
-                ScrollView {
-                    if let message = store.activeMessages.first(where: { $0.id == presented.id }) {
-                        switch presented {
-                        case .payment:
-                            if let draft = message.draft {
-                                draftCard(draft, messageID: message.id).padding()
-                            }
-                        case .documents:
-                            VStack(alignment: .leading, spacing: 16) {
-                                ForEach(message.templates ?? []) { document in
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Text(document.title).font(.headline)
-                                        ForEach(document.fields, id: \.label) { field in
-                                            draftRow(field.label, field.value ?? "Не заполнено")
-                                        }
-                                        Text("Черновик").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    .padding()
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-                                }
-                            }.padding()
+            if case .payroll = presented,
+               let message = store.activeMessages.first(where: { $0.id == presented.id }),
+               let payroll = message.payroll, let threadId = store.activeThreadID,
+               let thread = store.activeThread {
+                NavigationStack {
+                    PayrollApprovalView(bank: bank, data: payroll, clientId: thread.clientId, sessionId: threadId.uuidString) { accepted in
+                        if let id = payroll.documentId {
+                            store.resolvePayroll(documentId: id, in: threadId, accepted: accepted)
                         }
                     }
                 }
-                .navigationTitle({
-                    if case .payment = presented { return "Проверьте платёж" }
-                    return "Документы"
-                }())
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { store.presentedRun = nil }
-                } }
+            } else {
+                runDetails(presented)
             }
+        }
+    }
+
+    private func runDetails(_ presented: AgentRunSheet) -> some View {
+        NavigationStack {
+            ScrollView {
+                if let message = store.activeMessages.first(where: { $0.id == presented.id }) {
+                    switch presented {
+                    case .payment:
+                        if let draft = message.draft {
+                            draftCard(draft, messageID: message.id).padding()
+                        }
+                    case .documents:
+                        VStack(alignment: .leading, spacing: 16) {
+                            ForEach(message.templates ?? []) { document in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(document.title).font(.headline)
+                                    ForEach(document.fields, id: \.label) { field in
+                                        draftRow(field.label, field.value ?? "Не заполнено")
+                                    }
+                                    Text("Черновик").font(.caption).foregroundStyle(.secondary)
+                                }
+                                .padding()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                            }
+                        }.padding()
+                    case .payroll:
+                        EmptyView()
+                    }
+                }
+            }
+            .navigationTitle({
+                if case .payment = presented { return "Проверьте платёж" }
+                return "Документы"
+            }())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) {
+                Button("Закрыть") { store.presentedRun = nil }
+            } }
         }
     }
 
@@ -1878,21 +1924,30 @@ struct AgentChatView: View {
                 }
 
                 VStack(spacing: 9) {
-                    quickPromptButton(
-                        title: "Повтори последний платёж \(sampleParty)",
-                        subtitle: "Поиск реквизитов → черновик → подпись по SMS",
-                        prompt: "Повтори последний платёж \(sampleParty)"
-                    )
-                    quickPromptButton(
-                        title: "Хватит ли денег до конца месяца?",
-                        subtitle: "Баланс из API, расчёт списаний и допущений",
-                        prompt: "Хватит ли мне денег до конца месяца?"
-                    )
-                    quickPromptButton(
-                        title: "Переведи денег",
-                        subtitle: "Проверка уточняющих вопросов при неполном запросе",
-                        prompt: "Переведи денег"
-                    )
+                    if analysisMode {
+                        quickPromptButton(title: "Прогноз на 30 дней", subtitle: "Календарь, минимальный остаток и резерв",
+                                          prompt: "Дай прогноз и стратегию на 30 дней")
+                        quickPromptButton(title: "График расходов", subtitle: "По категориям за 30 дней",
+                                          prompt: "Построй график расходов по категориям за 30 дней")
+                        quickPromptButton(title: "Рассчитать налоги по зарплате", subtitle: "Удержания и взносы по ведомости",
+                                          prompt: "Рассчитай налоги по зарплате за текущий месяц")
+                    } else {
+                        quickPromptButton(
+                            title: "Повтори последний платёж \(sampleParty)",
+                            subtitle: "Поиск реквизитов → черновик → подпись по SMS",
+                            prompt: "Повтори последний платёж \(sampleParty)"
+                        )
+                        quickPromptButton(
+                            title: "Хватит ли денег до конца месяца?",
+                            subtitle: "Баланс из API, расчёт списаний и допущений",
+                            prompt: "Хватит ли мне денег до конца месяца?"
+                        )
+                        quickPromptButton(
+                            title: "Переведи денег",
+                            subtitle: "Проверка уточняющих вопросов при неполном запросе",
+                            prompt: "Переведи денег"
+                        )
+                    }
                 }
                 .padding(.horizontal, 16)
             }
@@ -1903,7 +1958,7 @@ struct AgentChatView: View {
 
     private func quickPromptButton(title: String, subtitle: String, prompt: String) -> some View {
         Button {
-            Task { await store.send(prompt, bank: bank) }
+            Task { await store.send(prompt, bank: bank, requiresServer: analysisMode) }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -2246,6 +2301,29 @@ struct AgentChatView: View {
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    ForEach(message.charts ?? []) { chart in
+                        FinanceChartView(chart: chart)
+                    }
+                    if let payroll = message.payroll {
+                        Button {
+                            store.presentedRun = .payroll(message.id)
+                        } label: {
+                            Label(payroll.documentId == nil ? "Открыть расчёт зарплаты" : "Проверить и отправить ведомость",
+                                  systemImage: "person.2")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    ForEach(message.suggestions ?? [], id: \.self) { suggestion in
+                        Button {
+                            Task { await store.send(suggestion, bank: bank, requiresServer: analysisMode) }
+                        } label: {
+                            Text(suggestion).font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.isSending)
+                    }
+
                     if let draft = message.draft {
                         Button {
                             store.presentedRun = .payment(message.id)
@@ -2564,7 +2642,7 @@ struct AgentChatView: View {
         let text = input
         input = ""
         inputFocused = false
-        Task { await store.send(text, bank: bank) }
+        Task { await store.send(text, bank: bank, requiresServer: analysisMode) }
     }
 }
 

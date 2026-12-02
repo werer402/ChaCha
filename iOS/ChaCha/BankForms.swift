@@ -51,6 +51,7 @@ struct Recipient: Identifiable {
 
 struct PaymentsView: View {
     let bank: Bank
+    let openPayroll: () -> Void
     @State private var foreign = false
 
     var body: some View {
@@ -68,7 +69,7 @@ struct PaymentsView: View {
                 }
             }
             Section("Другие операции") {
-                link(.salary)
+                Button(action: openPayroll) { Label("Зарплата всем сотрудникам", systemImage: "person.2") }
                 if !foreign { link(.card) }
             }
         }
@@ -199,7 +200,13 @@ struct DocumentView: View {
                             bank.toggleFavorite(id)
                         }
                         if [.draft, .pending].contains(entry.status) {
-                            Button("Проверить и отправить") { review = entry }
+                            if entry.documentType == "PAYROLL_REGISTRY" {
+                                Text("Откройте этот черновик в чате или в разделе «Платежи → Зарплата всем сотрудникам».")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Button("Проверить и отправить") { review = entry }
+                            }
                         }
                     }
                 }
@@ -264,7 +271,7 @@ struct ReviewView: View {
 
 #Preview("Платежи") {
     NavigationStack {
-        PaymentsView(bank: Bank())
+        PaymentsView(bank: Bank(), openPayroll: {})
     }
     .tint(Theme.accent)
 }

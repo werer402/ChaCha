@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import uuid
@@ -11,7 +12,9 @@ import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
-from .agent_orchestrator import DEMO_JWT, AgentOrchestrator
+from .agent_orchestrator import DEMO_JWT, AgentOrchestrator, BankInternalClient
+from .finance_data import bank_today
+from .finance_workflows import AnalysisQuery, FinanceError, overview, read
 from .audit import AuditLogger
 from .bank_store import BankStore
 from .progress import event_receiver
@@ -27,6 +30,8 @@ from .schemas import (
     AuditEntry,
     DocumentStatus,
     FaultConfig,
+    FinanceOverview,
+    PayrollPreview,
     LlmConfigUpdateRequest,
     PlanStep,
     RequestSmsResponse,
@@ -63,6 +68,34 @@ def create_agent_and_demo_router(
             "counterparties": store.list_counterparties(clientId),
             "templates": store.list_template_drafts(clientId, sessionId),
         }
+
+    @router.get("/api/agent/analysis", response_model=FinanceOverview)
+    async def agent_analysis(clientId: int, days: Annotated[int, Query(ge=1, le=90)] = 30,
+                             account: str | None = None) -> FinanceOverview:
+        trace = ExecutionTrace(intent="analysis_dashboard", engine="bank-api")
+        bank = BankInternalClient(asgi_app, str(uuid.uuid4()), trace)
+        try:
+            return await overview(bank, clientId, orchestrator.demo_date or bank_today(), AnalysisQuery("accounts", days, account))
+        except FinanceError as error:
+            raise HTTPException(error.status, detail=error.data.get("message", "Не удалось получить данные для анализа.")) from error
+
+    async def payroll_summary(client_id: int, period: dt.date, account: str | None, session_id: str | None = None) -> dict:
+        trace = ExecutionTrace(intent="payroll_screen", engine="bank-api")
+        bank = BankInternalClient(asgi_app, session_id or str(uuid.uuid4()), trace)
+        params = {"period": period.isoformat(), **({"account": account} if account else {})}
+        try:
+            return await read(bank, f"/api/v1/clients/{client_id}/payroll", params=params, method="POST" if session_id else "GET")
+        except FinanceError as error:
+            raise HTTPException(error.status, detail=error.data.get("message", "Не удалось получить данные ведомости.")) from error
+
+    @router.get("/api/agent/payroll", response_model=PayrollPreview)
+    async def agent_payroll(clientId: int, period: dt.date, account: str | None = None) -> dict:
+        return await payroll_summary(clientId, period, account)
+
+    @router.post("/api/agent/payroll", response_model=PayrollPreview)
+    async def agent_prepare_payroll(clientId: int, period: dt.date, sessionId: Annotated[str, Query(min_length=1, max_length=120)],
+                                    account: str | None = None) -> dict:
+        return await payroll_summary(clientId, period, account, sessionId)
 
     @router.post("/api/agent/chat", response_model=AgentChatResponse)
     async def agent_chat(body: AgentChatRequest) -> AgentChatResponse:
@@ -104,6 +137,11 @@ def create_agent_and_demo_router(
 
     def require_pending(body: AgentSmsRequest | AgentConfirmSmsRequest | AgentCancelRequest, statuses: tuple[str, ...]):
         ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
+        if payroll:
+            if payroll["statusId"] != 17010:
+                raise HTTPException(status_code=409, detail="Статус ведомости изменился. Откройте расчёт, чтобы его обновить.")
+            return ctx
         if not ctx.pending_draft or ctx.pending_draft.documentId != body.documentId or ctx.pending_draft.status not in statuses:
             raise HTTPException(status_code=409, detail="Платёжный черновик не ожидает этого действия в текущем чате.")
         return ctx
@@ -126,7 +164,10 @@ def create_agent_and_demo_router(
             detail = resp.json().get("message", "Не удалось запросить SMS-код")
             raise HTTPException(status_code=resp.status_code, detail=detail)
 
-        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
+        if payroll and payroll["statusId"] == 17010:
+            pass
+        elif ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "sms_sent"
         else:
             store.revoke_sms(body.documentId)
@@ -136,6 +177,7 @@ def create_agent_and_demo_router(
     @router.post("/api/agent/confirm-sms", response_model=AgentConfirmSmsResponse)
     async def agent_confirm_sms(body: AgentConfirmSmsRequest) -> AgentConfirmSmsResponse:
         ctx = require_pending(body, ("sms_sent",))
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
         audit.log(
             "USER_SUBMITTED_OTP",
             f"Отправлена попытка проверки кода для документа #{body.documentId}",
@@ -191,6 +233,8 @@ def create_agent_and_demo_router(
             ctx.pending_draft.status = "confirmed"
             ctx.pending_draft = None
 
+        if payroll and ctx.pending_payroll_id == body.documentId:
+            ctx.pending_payroll_id = None
         status_obj = DocumentStatus(**signed_doc["status"])
         balance_note = (f"Остаток по данным банка: {updated_balance} BYN."
                         if updated_balance is not None else "Платёж принят в симуляторе. Остаток сейчас недоступен, проверьте его позже в разделе «Счета».")
@@ -226,7 +270,8 @@ def create_agent_and_demo_router(
             updatedBalance=updated_balance if updated_balance is not None else "—",
             accountNumber=acc_num,
             reply=(
-                f"Документ #{body.documentId} ({cp_name}, {amount} BYN) подтверждён SMS-кодом. "
+                (f"Зарплатная ведомость #{body.documentId} на {len(payroll['employees'])} сотрудников ({amount} BYN) подтверждена SMS-кодом. "
+                 if payroll else f"Документ #{body.documentId} ({cp_name}, {amount} BYN) подтверждён SMS-кодом. ") +
                 f"Статус в банке: «{status_obj.name}» (принят АБС в обработку, не мгновенное зачисление).\n\n{balance_note}"
             ),
             planTitle="Подтверждение и отправка платежа",
@@ -240,8 +285,11 @@ def create_agent_and_demo_router(
         ctx = require_pending(body, ("waiting", "sms_sent"))
         if not store.cancel_draft(body.clientId, body.documentId):
             raise HTTPException(status_code=409, detail="Статус изменился. Проверьте документ в списке.")
-        ctx.pending_draft.status = "cancelled"
-        ctx.pending_draft = None
+        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
+            ctx.pending_draft.status = "cancelled"
+            ctx.pending_draft = None
+        if ctx.pending_payroll_id == body.documentId:
+            ctx.pending_payroll_id = None
 
         audit.log(
             "USER_CANCELLED",

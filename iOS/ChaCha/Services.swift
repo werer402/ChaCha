@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProductsView: View {
     let bank: Bank
+    let openPayroll: () -> Void
 
     var body: some View {
         List {
@@ -27,11 +28,14 @@ struct ProductsView: View {
                 NavigationLink {
                     CounterpartyView(bank: bank)
                 } label: { Label("Проверка контрагента", systemImage: "magnifyingglass") }
-                product("Зарплатный проект", icon: "person.2", description: "Выплаты сотрудникам.")
+                Button(action: openPayroll) { Label("Зарплатный проект", systemImage: "person.2") }
                 product("Эквайринг", icon: "point.3.connected.trianglepath.dotted", description: "Приём платежей.")
                 product("Самоинкассация", icon: "banknote", description: "Приём наличных через банкомат.")
                 product("BitTax", icon: "calculator", description: "Сервис бухгалтерского учёта.")
                 product("Платформа inSales", icon: "cart", description: "Платформа интернет-магазина.")
+            }
+            Section("Справка") {
+                NavigationLink { InfoView(bank: bank) } label: { Label("Информация и подсказки", systemImage: "info.circle") }
             }
         }
         .navigationTitle("Продукты и сервисы")
@@ -334,7 +338,7 @@ struct RatingView: View {
 
 #Preview("Продукты") {
     NavigationStack {
-        ProductsView(bank: Bank())
+        ProductsView(bank: Bank(), openPayroll: {})
     }
     .tint(Theme.accent)
 }

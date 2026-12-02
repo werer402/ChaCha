@@ -8,6 +8,7 @@ enum Status: String, CaseIterable, Codable, Identifiable {
     case processing = "В обработке"
     case rejected = "Отказанные"
     case draft = "Черновики"
+    case cancelled = "Отменённые"
 
     var id: String { rawValue }
     var caption: String {
@@ -18,6 +19,7 @@ enum Status: String, CaseIterable, Codable, Identifiable {
         case .rejected: "Отклонён"
         case .draft: "Черновик"
         case .processing: "В обработке"
+        case .cancelled: "Отменён"
         }
     }
 }
@@ -86,6 +88,7 @@ struct CounterpartyRecord: Identifiable, Codable {
 struct Entry: Identifiable, Codable {
     var id = UUID()
     var backendDocumentId: Int? = nil
+    var documentType: String? = nil
     var date = Date()
     var status: Status = .draft
     var title: String
@@ -253,6 +256,7 @@ private struct BundledSeedRoot: Decodable {
     private var snapshot: Snapshot
 
     var isBackendConnected = false
+    var financeRevision = 0
     var backendStatusText = "Локальный контур (офлайн-база Хакатона)"
     var ollamaStatusText = "Резервный NLU-контур"
     var whisperReady = false
@@ -344,6 +348,7 @@ private struct BundledSeedRoot: Decodable {
                 ollamaStatusText = "Ключ LLM не задан → Guarded NLU"
             }
             whisperReady = health.whisper.ready
+            financeRevision += 1
             await refreshActiveClientFromBackend()
         } catch {
             isBackendConnected = false
@@ -473,6 +478,7 @@ private struct BundledSeedRoot: Decodable {
     }
 
     func confirm(_ entry: Entry) throws {
+        guard entry.documentType != "PAYROLL_REGISTRY" else { throw PaymentError.unavailable }
         if faults.global500 || faults.sign500 {
             appendLocalAudit(
                 eventType: "API_ERROR",
@@ -566,6 +572,7 @@ private struct BundledSeedRoot: Decodable {
         case 17020: .signed
         case 17010: .pending
         case 17001: .draft
+        case 17060: .cancelled
         default: .executed
         }
         var details: [String: String] = [:]
@@ -577,9 +584,10 @@ private struct BundledSeedRoot: Decodable {
 
         return Entry(
             backendDocumentId: raw.id,
+            documentType: raw.docType,
             date: docDate,
             status: status,
-            title: "Платёжное поручение №\(map["COMMON_COLUMNS_DOC_NUMBER"] ?? "\(raw.id)")",
+            title: "\(raw.docType == "PAYROLL_REGISTRY" ? "Зарплатная ведомость" : "Платёжное поручение") №\(map["COMMON_COLUMNS_DOC_NUMBER"] ?? "\(raw.id)")",
             party: map["COMMON_COLUMNS_CONTRAGENT"] ?? "",
             purpose: map["PAYMENT_PURPOSE"] ?? "",
             account: map["COMMON_COLUMNS_CUSTOMER_ACCOUNT"],

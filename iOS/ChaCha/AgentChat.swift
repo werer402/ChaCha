@@ -1693,15 +1693,17 @@ struct AgentChatView: View {
             VStack(spacing: 18) {
                 Spacer(minLength: 22)
 
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(aiGradient)
-                        .frame(width: 56, height: 56)
-                        .shadow(color: Theme.navy.opacity(0.22), radius: 10, y: 5)
-                    Image(systemName: "sparkles")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
+                Image("SberChadAvatar")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 54, height: 54)
+                    .padding(4)
+                    .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Theme.navy.opacity(0.18), lineWidth: 1)
+                    )
+                    .shadow(color: Theme.navy.opacity(0.16), radius: 10, y: 4)
 
                 VStack(spacing: 5) {
                     Text("СберЧад · \(bank.activeClient.shortTitle)")
@@ -1812,15 +1814,20 @@ struct AgentChatView: View {
         }
     }
 
+    private var agentAvatarBadge: some View {
+        Image("SberChadAvatar")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 24, height: 24)
+            .padding(2)
+            .background(Color(.systemBackground), in: Circle())
+            .overlay(Circle().stroke(Theme.navy.opacity(0.20), lineWidth: 0.9))
+            .padding(.top, 2)
+    }
+
     private var liveThinkingPlanCard: some View {
         HStack(alignment: .top, spacing: 8) {
-            ZStack {
-                Circle().fill(aiGradient).frame(width: 28, height: 28)
-                Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-            }
-            .padding(.top, 2)
+            agentAvatarBadge
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -2080,13 +2087,7 @@ struct AgentChatView: View {
             }
         } else {
             HStack(alignment: .top, spacing: 8) {
-                ZStack {
-                    Circle().fill(aiGradient).frame(width: 28, height: 28)
-                    Image(systemName: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-                .padding(.top, 2)
+                agentAvatarBadge
 
                 VStack(alignment: .leading, spacing: 10) {
                     planAndTransparencyDisclosure(for: message)

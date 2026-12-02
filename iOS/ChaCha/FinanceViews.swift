@@ -28,13 +28,13 @@ struct FinanceHero<Content: View>: View {
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(.white)
-        .background(Theme.heroGradient, in: RoundedRectangle(cornerRadius: 24))
+        .background(Theme.navy, in: RoundedRectangle(cornerRadius: 24))
     }
 }
 
 struct FinanceChartView: View {
     let chart: FinanceChart
-    @State private var selectedDay: String?
+    @State private var selectedDate: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -52,43 +52,57 @@ struct FinanceChartView: View {
     }
 
     private var forecastChart: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let ticks = chart.points.filter { $0.series == "По календарю" }.map(\.label)
-            let stride = max(1, ticks.count / 4)
-            let axis = ticks.enumerated().filter { $0.offset.isMultiple(of: stride) }.map(\.element)
+        let dates = chart.points.filter { $0.series == "По календарю" }.compactMap(\.calendarDate)
+        let stride = max(1, (dates.count - 1) / 4)
+        let axis = dates.enumerated().filter { $0.offset.isMultiple(of: stride) }.map(\.element)
+        let day = selectedDate.flatMap { selection in
+            dates.min { abs($0.timeIntervalSince(selection)) < abs($1.timeIntervalSince(selection)) }
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
             Chart {
-                RuleMark(y: .value("Нулевой остаток", 0))
+                RuleMark(y: .value("Нулевой остаток", 0.0))
                     .foregroundStyle(.secondary.opacity(0.5))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 ForEach(chart.points) { point in
-                    LineMark(x: .value("Дата", point.label), y: .value("Остаток", point.number),
-                             series: .value("Сценарий", point.series))
-                        .foregroundStyle(by: .value("Сценарий", point.series))
-                }
-                if let selectedDay {
-                    RuleMark(x: .value("Дата", selectedDay))
-                        .foregroundStyle(.secondary.opacity(0.6))
-                    ForEach(chart.points.filter { $0.label == selectedDay }) { point in
-                        PointMark(x: .value("Дата", point.label), y: .value("Остаток", point.number))
+                    if let date = point.calendarDate {
+                        LineMark(x: .value("Дата", date), y: .value("Остаток", point.number),
+                                 series: .value("Сценарий", point.series))
                             .foregroundStyle(by: .value("Сценарий", point.series))
+                        if dates.count == 1 || date == day {
+                            PointMark(x: .value("Дата", date), y: .value("Остаток", point.number))
+                                .foregroundStyle(by: .value("Сценарий", point.series))
+                        }
                     }
+                }
+                if let day {
+                    RuleMark(x: .value("Дата", day)).foregroundStyle(.secondary.opacity(0.6))
                 }
             }
             .chartForegroundStyleScale(["По календарю": Theme.chartPrimary, "Без ожидаемых поступлений": Theme.chartSecondary])
-            .chartXAxis { AxisMarks(values: axis) }
-            .chartXSelection(value: $selectedDay)
+            .chartXAxis {
+                AxisMarks(values: axis) { value in
+                    AxisTick()
+                    if let date = value.as(Date.self),
+                       let point = chart.points.first(where: { $0.calendarDate == date }) {
+                        AxisValueLabel { Text(point.label) }
+                    }
+                }
+            }
+            .chartXSelection(value: $selectedDate)
             .chartLegend(.hidden)
             .frame(height: 180)
 
             legend("По календарю", color: Theme.chartPrimary)
             legend("Без ожидаемых поступлений", color: Theme.chartSecondary)
-            if let selectedDay {
-                ForEach(chart.points.filter { $0.label == selectedDay }) { point in
+            if let day {
+                ForEach(chart.points.filter { $0.calendarDate == day }) { point in
                     LabeledContent("\(point.label) · \(point.series)", value: financeMoney(point.value))
                         .font(.caption)
                 }
             }
         }
+        .onChange(of: dates) { _, _ in selectedDate = nil }
     }
 
     private var movementChart: some View {
@@ -173,11 +187,17 @@ struct FinanceAnalysisView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         dashboardHeader
+                        analysisFilters
+                        Button(action: openPayroll) {
+                            Label("Зарплата и налоги", systemImage: "person.2")
+                                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered)
                         if loadedKey == query, let overview {
                             reportCards(overview)
                         } else if loadedKey == query, let error {
                             ContentUnavailableView {
-                                Label("Анализ недоступен", systemImage: "wifi.exclamationmark")
+                                Label("Не удалось загрузить анализ", systemImage: "exclamationmark.circle")
                             } description: {
                                 Text(error)
                             } actions: {
@@ -212,41 +232,66 @@ struct FinanceAnalysisView: View {
                         .lineLimit(1)
                 }
             }
-            Button {
-                openPayroll()
-            } label: {
-                Label("Зарплата и налоги", systemImage: "person.2").font(.subheadline.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .tint(Theme.amber)
         }
     }
 
-    @ViewBuilder private func reportCards(_ report: FinanceOverview) -> some View {
-        HStack {
-            Menu {
-                Picker("Счёт", selection: $account) {
-                    Text("Все счета").tag(nil as String?)
-                    ForEach(bank.accounts) { row in
-                        Text("\(row.name) · …\(row.id.suffix(4))").tag(Optional(row.id))
-                    }
-                }
-            } label: {
-                Label(account.map { "Счёт …\($0.suffix(4))" } ?? "Все счета", systemImage: "building.columns")
+    private var analysisFilters: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                organizationMenu
+                accountMenu
+                periodMenu
             }
-            Spacer()
-            Menu {
-                Picker("Период", selection: $days) {
-                    Text("7 дней").tag(7)
-                    Text("30 дней").tag(30)
-                    Text("90 дней").tag(90)
-                }
-            } label: {
-                Label("\(days) дн.", systemImage: "calendar")
+            VStack(alignment: .leading) {
+                organizationMenu
+                accountMenu
+                periodMenu
             }
         }
         .font(.subheadline.weight(.semibold))
         .buttonStyle(.bordered)
+    }
+
+    private var organizationMenu: some View {
+        Menu {
+            Picker("Организация", selection: $bank.selectedClientId) {
+                ForEach(bank.clients) { profile in Text(profile.shortTitle).tag(profile.id) }
+            }
+        } label: {
+            Label("Организация", systemImage: "building.2")
+        }
+    }
+
+    private var accountMenu: some View {
+        Menu {
+            Picker("Счёт", selection: $account) {
+                Text("Все счета").tag(nil as String?)
+                ForEach(bank.accounts) { row in
+                    Text("\(row.name) · …\(row.id.suffix(4))").tag(Optional(row.id))
+                }
+            }
+        } label: {
+            Label(account.map { "Счёт …\($0.suffix(4))" } ?? "Все счета", systemImage: "building.columns")
+        }
+    }
+
+    private var periodMenu: some View {
+        Menu {
+            Picker("Период", selection: $days) {
+                Text("7 дней").tag(7)
+                Text("30 дней").tag(30)
+                Text("90 дней").tag(90)
+            }
+        } label: {
+            Label("\(days) дн.", systemImage: "calendar")
+        }
+    }
+
+    @ViewBuilder private func reportCards(_ report: FinanceOverview) -> some View {
+        if report.charts.isEmpty {
+            ContentUnavailableView("Нет данных для графиков", systemImage: "chart.xyaxis.line",
+                                   description: Text("Выберите другой счёт, период или организацию. Для демонстрации подойдёт ИП Васин."))
+        }
 
         if let projected = report.projected {
             VStack(alignment: .leading, spacing: 9) {
@@ -316,7 +361,7 @@ struct FinanceAnalysisView: View {
         } catch {
             guard !Task.isCancelled, request == query else { return }
             overview = nil
-            self.error = "\(error.localizedDescription) Проверьте подключение к серверу ноутбука."
+            self.error = error.localizedDescription
             loadedKey = request
         }
     }

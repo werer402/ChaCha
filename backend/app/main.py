@@ -60,6 +60,7 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
         whisper = await speech.status()
         return {
             "status": "ok",
+            "financeApiVersion": 1,
             "clientsLoaded": len(bank_store.clients),
             "accountsLoaded": len(bank_store.accounts),
             "faults": bank_store.faults.model_dump(),

@@ -41,6 +41,7 @@ struct BackendHealthResponse: Codable {
     var status: String
     var clientsLoaded: Int
     var accountsLoaded: Int
+    var financeApiVersion: Int?
     var faults: RemoteFaultConfig
     var llm: RemoteLlmSummary?
     var ollama: RemoteOllamaStatus
@@ -239,12 +240,18 @@ private extension JSONEncoder {
 
 enum BackendError: LocalizedError {
     case invalidURL
+    case financeUnavailable
+    case invalidFinanceResponse
     case serverError(Int, String)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "Некорректный адрес сервера."
+        case .financeUnavailable:
+            return "На сервере ноутбука нет этого раздела. Обновите main в папке, из которой запущен ChaCha, и перезапустите сервер."
+        case .invalidFinanceResponse:
+            return "Сервер ответил в неожиданном формате. Проверьте, что в настройках указан адрес FastAPI с портом 8000."
         case .serverError(_, let msg):
             return msg
         }
@@ -291,8 +298,26 @@ final class BackendClient {
     var hasDirectLlmKey: Bool { false }
 
     private func makeURL(_ path: String) throws -> URL {
-        let cleanBase = baseURLString.hasSuffix("/") ? String(baseURLString.dropLast()) : baseURLString
-        guard let url = URL(string: cleanBase + path) else { throw BackendError.invalidURL }
+        let address = baseURLString.contains("://") ? baseURLString : "http://" + baseURLString
+        guard var base = URLComponents(string: address),
+              ["http", "https"].contains(base.scheme?.lowercased() ?? ""),
+              let host = base.host, !host.isEmpty else { throw BackendError.invalidURL }
+        var prefix = base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        for suffix in ["api/health", "docs", "openapi.json"] {
+            if prefix == suffix {
+                prefix = ""
+                break
+            }
+            if prefix.hasSuffix("/" + suffix) {
+                prefix.removeLast(suffix.count + 1)
+                break
+            }
+        }
+        guard let route = URLComponents(string: path) else { throw BackendError.invalidURL }
+        base.path = (prefix.isEmpty ? "" : "/" + prefix) + route.path
+        base.percentEncodedQuery = route.percentEncodedQuery
+        base.fragment = nil
+        guard let url = base.url else { throw BackendError.invalidURL }
         return url
     }
 
@@ -318,7 +343,7 @@ final class BackendClient {
 
     func checkHealth() async throws -> BackendHealthResponse {
         var req = URLRequest(url: try makeURL("/api/health"))
-        req.timeoutInterval = 3.0
+        req.timeoutInterval = 6.0
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             throw BackendError.serverError((resp as? HTTPURLResponse)?.statusCode ?? 500, "Сервер недоступен")
@@ -398,12 +423,31 @@ final class BackendClient {
         guard let url = components.url else { throw BackendError.invalidURL }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = method
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw BackendError.invalidURL }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            let message = error.code == .timedOut
+                ? "Сервер не успел ответить. Обновите раздел."
+                : "Не удалось связаться с сервером по адресу \(baseURLString). Проверьте Wi-Fi и доступ к локальной сети."
+            throw BackendError.serverError(0, message)
+        }
+        guard let http = response as? HTTPURLResponse else { throw BackendError.invalidFinanceResponse }
+        if http.statusCode == 404,
+           let body = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+           body["detail"] == "Not Found" {
+            throw BackendError.financeUnavailable
+        }
         guard http.statusCode == 200 else {
             throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw BackendError.invalidFinanceResponse
+        }
     }
 
     func requestSms(sessionId: String, clientId: Int, documentId: Int) async throws -> RemoteSmsResponse {

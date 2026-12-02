@@ -338,6 +338,9 @@ private struct BundledSeedRoot: Decodable {
             isBackendConnected = true
             faults = health.faults
             backendStatusText = "FastAPI подключён (\(health.clientsLoaded) клиентов)"
+            if health.financeApiVersion ?? 0 > 0 {
+                backendStatusText += " · Анализ и зарплата"
+            }
             if let llm = health.llm, llm.configured {
                 ollamaStatusText = "LLM: \(llm.model) (\(llm.maskedKey))"
             } else if health.ollama.ready, let active = health.ollama.activeModel {

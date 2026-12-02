@@ -8,6 +8,11 @@ struct FinancePoint: Codable, Identifiable {
 
     var id: String { "\(series)-\(date ?? label)" }
     var number: Double { Double(value) ?? 0 }
+
+    var calendarDate: Date? {
+        guard let date else { return nil }
+        return try? Date.ISO8601FormatStyle().year().month().day().dateSeparator(.dash).parse(date)
+    }
 }
 
 struct FinanceChart: Codable, Identifiable {

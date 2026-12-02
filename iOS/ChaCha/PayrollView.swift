@@ -8,12 +8,12 @@ struct PayrollView: View {
     @State private var account: String?
     @State private var preview: PayrollPreview?
     @State private var approval: Approval?
+    @State private var showApproval = false
     @State private var loadedQuery: Query?
     @State private var loadingDraft = false
     @State private var error: String?
 
-    private struct Approval: Identifiable {
-        let id: Int
+    private struct Approval {
         let items: PayrollPreview
         let clientId: Int
     }
@@ -22,6 +22,8 @@ struct PayrollView: View {
         let client: Int
         let period: String
         let account: String?
+        let endpoint: String
+        let revision: Int
     }
 
     private var period: Date {
@@ -36,7 +38,8 @@ struct PayrollView: View {
         date.locale = Locale(identifier: "en_US_POSIX")
         date.timeZone = TimeZone(identifier: "Europe/Minsk")
         date.dateFormat = "yyyy-MM"
-        return Query(client: bank.selectedClientId, period: date.string(from: period) + "-01", account: account)
+        return Query(client: bank.selectedClientId, period: date.string(from: period) + "-01",
+                     account: account, endpoint: bank.api.baseURLString, revision: bank.financeRevision)
     }
 
     var body: some View {
@@ -51,6 +54,9 @@ struct PayrollView: View {
             }
 
             Section {
+                Picker("Организация", selection: $bank.selectedClientId) {
+                    ForEach(bank.clients) { profile in Text(profile.shortTitle).tag(profile.id) }
+                }
                 Picker("Расчётный месяц", selection: $offset) {
                     Text("Текущий").tag(0)
                     Text("Прошлый").tag(-1)
@@ -65,7 +71,6 @@ struct PayrollView: View {
             }
 
             if loadedQuery == query, let preview {
-                PayrollDetails(data: preview)
                 Section {
                     if let id = preview.paidDocumentId {
                         Label("Ведомость №\(id) принята банком", systemImage: "checkmark.seal.fill")
@@ -80,11 +85,13 @@ struct PayrollView: View {
                         } label: {
                             Label(loadingDraft ? "Готовлю ведомость…" : "Выплатить всем сотрудникам", systemImage: "paperplane.fill")
                                 .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                         }
                         .disabled(loadingDraft)
                     }
                 }
+                PayrollDetails(data: preview)
             } else if loadedQuery != query {
                 Section { ProgressView("Получаю ведомость…") }
             }
@@ -102,13 +109,14 @@ struct PayrollView: View {
                 Button("Закрыть") { dismiss() }
             }
         }
-        .sheet(item: $approval) { selected in
-            NavigationStack {
-                PayrollApprovalView(bank: bank, data: selected.items, clientId: selected.clientId, sessionId: sessionId) { _ in
+        .navigationDestination(isPresented: $showApproval) {
+            if let approval {
+                PayrollApprovalView(bank: bank, data: approval.items, clientId: approval.clientId, sessionId: sessionId) { _ in
                     Task { await load(query) }
                 }
             }
         }
+        .onChange(of: bank.selectedClientId) { _, _ in account = nil }
         .task(id: query) { await load(query) }
         .refreshable { await load(query) }
     }
@@ -138,8 +146,9 @@ struct PayrollView: View {
             guard request == query else { return }
             preview = result
             error = nil
-            if let id = result.documentId {
-                approval = Approval(id: id, items: result, clientId: request.client)
+            if result.documentId != nil {
+                approval = Approval(items: result, clientId: request.client)
+                showApproval = true
                 bank.isBackendConnected = true
                 await bank.refreshActiveClientFromBackend()
             }
@@ -233,7 +242,6 @@ struct PayrollApprovalView: View {
                     Text(confirmation).font(.subheadline)
                 }
             }
-            PayrollDetails(data: data)
             if let documentId = data.documentId, confirmation == nil, !cancelled {
                 Section("Подтверждение ведомости №\(documentId)") {
                     if let sms {
@@ -261,11 +269,12 @@ struct PayrollApprovalView: View {
                     if let error { Text(error).font(.subheadline).foregroundStyle(.red) }
                 }
             }
+            PayrollDetails(data: data)
         }
         .navigationTitle(data.documentId == nil ? "Расчёт зарплаты" : "Проверьте ведомость")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
+            ToolbarItem(placement: .confirmationAction) {
                 Button("Готово") { dismiss() }.disabled(busy)
             }
         }

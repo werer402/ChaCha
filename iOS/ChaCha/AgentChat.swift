@@ -322,6 +322,9 @@ enum AgentRunSheet: Identifiable {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
 
+        let financialWords = #"график|диаграм|зарплат|ведомост|налог|прогноз|разрыв|стратеги|движение денег|анализ|расход.*категори"#
+        let financeRequest = text.range(of: financialWords, options: [.regularExpression, .caseInsensitive]) != nil
+        let needsFinanceServer = requiresServer || financeRequest
         let cid = bank.selectedClientId
         let tIdx = ensureActiveThread(for: text, clientId: cid)
         let sessionUUID = threads[tIdx].id
@@ -364,6 +367,10 @@ enum AgentRunSheet: Identifiable {
                 }
             )
             bank.isBackendConnected = true
+            if financeRequest, remote.charts == nil, remote.suggestions == nil,
+               remote.payroll == nil, remote.draft == nil, remote.templateDrafts?.isEmpty != false {
+                throw BackendError.financeUnavailable
+            }
             let draftModel: ChatPaymentDraft? = remote.draft.map { d in
                 let entry = Entry(
                     backendDocumentId: d.documentId,
@@ -427,12 +434,11 @@ enum AgentRunSheet: Identifiable {
             persist()
             return
         } catch {
-            bank.isBackendConnected = false
-            let financialWords = #"график|диаграм|зарплат|налог|прогноз|разрыв|стратеги|движение денег|анализ|расход.*категори"#
-            if (requiresServer || text.range(of: financialWords, options: [.regularExpression, .caseInsensitive]) != nil),
-               let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
-                threads[index].messages.append(ChatMessage(role: .agent,
-                    text: "Не удалось получить данные с сервера ноутбука. \(error.localizedDescription) Проверьте подключение и повторите запрос."))
+            if let connectionError = error as? URLError, connectionError.code != .cancelled {
+                bank.isBackendConnected = false
+            }
+            if needsFinanceServer, let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
+                threads[index].messages.append(ChatMessage(role: .agent, text: error.localizedDescription))
                 persist()
                 return
             }

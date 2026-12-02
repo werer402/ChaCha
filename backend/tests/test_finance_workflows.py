@@ -35,6 +35,21 @@ class FinanceWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_finance_capability_and_empty_profiles(self):
+        health = self.client.get("/api/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json()["financeApiVersion"], 1)
+
+        params = {"clientId": 2000000023}
+        analysis = self.client.get("/api/agent/analysis", params=params)
+        self.assertEqual(analysis.status_code, 200)
+        self.assertEqual(analysis.json()["charts"], [])
+        self.assertTrue(analysis.json()["gaps"])
+
+        payroll = self.client.get("/api/agent/payroll", params={**params, "period": self.period})
+        self.assertEqual(payroll.status_code, 404)
+        self.assertIn("нет зарплатной ведомости", payroll.json()["detail"])
+
     def test_analysis_reconciles_accounts_calendar_and_chart(self):
         report = self.client.get("/api/agent/analysis", params={"clientId": CLIENT, "days": 30}).json()
         available = Decimal(report["available"])

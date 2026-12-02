@@ -25,7 +25,8 @@ def main() -> None:
 
     lan_ip = detect_lan_ip()
     print(f"============================================================")
-    print(f" ChaCha Backend запущен!")
+    print(" ChaCha Backend запущен!")
+    print(f" Папка проекта:    {Path(__file__).resolve().parents[1]}")
     print(f" Локально:         http://127.0.0.1:{args.port}/api/health")
     print(f" Для iPhone в Wi-Fi: http://{lan_ip}:{args.port}")
     print(f" Swagger UI:       http://127.0.0.1:{args.port}/docs")

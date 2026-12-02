@@ -1,24 +1,20 @@
 import SwiftUI
 
 enum Theme {
-    static let navy = Color(red: 0.06, green: 0.13, blue: 0.22)
-    static let amber = Color(red: 1.0, green: 0.80, blue: 0.51)
-    static let onNavy = Color(red: 0.78, green: 0.86, blue: 0.91)
+    static let navy = Color(red: 0.10, green: 0.15, blue: 0.27)
+    static let amber = Color(red: 0.99, green: 0.79, blue: 0.49)
+    static let accent = Color(red: 0.49, green: 0.26, blue: 0.08)
+    static let onNavy = Color.white.opacity(0.82)
     static let chartPrimary = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.35, green: 0.82, blue: 0.74, alpha: 1)
-            : UIColor(red: 0.04, green: 0.46, blue: 0.40, alpha: 1)
+            ? UIColor(red: 0.66, green: 0.73, blue: 0.87, alpha: 1)
+            : UIColor(red: 0.10, green: 0.15, blue: 0.27, alpha: 1)
     })
     static let chartSecondary = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 1.0, green: 0.70, blue: 0.46, alpha: 1)
-            : UIColor(red: 0.71, green: 0.33, blue: 0.10, alpha: 1)
+            ? UIColor(red: 0.99, green: 0.79, blue: 0.49, alpha: 1)
+            : UIColor(red: 0.49, green: 0.26, blue: 0.08, alpha: 1)
     })
-    static let accent = chartPrimary
-    static let heroGradient = LinearGradient(
-        colors: [navy, Color(red: 0.11, green: 0.29, blue: 0.34)],
-        startPoint: .topLeading, endPoint: .bottomTrailing
-    )
 }
 
 enum Page: Hashable {
@@ -258,13 +254,12 @@ struct HomeView: View {
                         .listRowSeparator(.hidden)
                 }
 
-                HStack(spacing: 10) {
-                    homeAction("Анализ денег", icon: "chart.line.uptrend.xyaxis", action: openAnalysis)
-                    homeAction("Зарплата", icon: "person.2", action: openPayroll)
+                Button(action: openAnalysis) {
+                    Label("Анализ денег", systemImage: "chart.line.uptrend.xyaxis")
                 }
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
+                Button(action: openPayroll) {
+                    Label("Зарплата", systemImage: "person.2")
+                }
 
                 Button(action: showPending) {
                     Label("На подпись · \(bank.entries.filter { $0.status == .pending }.count)", systemImage: "signature")
@@ -354,9 +349,7 @@ struct HomeView: View {
     private func accountCard(_ account: Account) -> some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label("Расчётный счёт", systemImage: "building.columns")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.onNavy)
+                Text("Расчётный счёт").font(.subheadline)
                 Spacer()
                 if bank.accounts.count > 1 {
                     Menu {
@@ -376,8 +369,7 @@ struct HomeView: View {
             }
             VStack(alignment: .leading, spacing: 5) {
                 Text(money(account.balance, account.currency))
-                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                    .monospacedDigit()
+                    .font(.system(.largeTitle, design: .monospaced, weight: .semibold))
                     .minimumScaleFactor(0.65).lineLimit(1)
                     .accessibilityIdentifier("account-balance")
                 Text(account.id).font(.footnote.monospaced()).foregroundStyle(.white.opacity(0.76))
@@ -390,26 +382,9 @@ struct HomeView: View {
             .tint(Theme.amber)
             .font(.footnote.weight(.semibold))
         }
-        .padding(22)
+        .padding(18)
         .foregroundStyle(.white)
-        .background(Theme.heroGradient, in: RoundedRectangle(cornerRadius: 24))
-    }
-
-    private func homeAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 9) {
-                Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 32, height: 32)
-                    .background(Theme.accent.opacity(0.13), in: Circle())
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
-        }
-        .buttonStyle(.plain)
+        .background(Theme.navy, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var noAccountsCard: some View {
@@ -465,11 +440,7 @@ struct EntryRow: View {
                 Text(entry.purpose).font(.subheadline).foregroundStyle(.secondary)
             }
             HStack {
-                Text(entry.status.caption)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(entry.status == .pending ? Theme.chartSecondary : Theme.accent)
-                    .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background((entry.status == .pending ? Theme.chartSecondary : Theme.accent).opacity(0.10), in: Capsule())
+                Text(entry.status.caption).foregroundStyle(entry.status == .signed ? .blue : Theme.accent)
                 Spacer()
                 if entry.favorite { Image(systemName: "star.fill").accessibilityLabel("В избранном") }
                 Text(entry.date.formatted(.dateTime.day().month().year().locale(Locale(identifier: "ru_RU"))))

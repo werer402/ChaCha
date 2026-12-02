@@ -29,6 +29,7 @@ class WorkflowTests(unittest.TestCase):
             self.app = create_app(self.store, self.audit)
         # Isolate from local backend/.env API key during deterministic workflow tests
         self.app.state.orchestrator.llm_config.api_key = ""
+        self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
         self.app.state.orchestrator._try_ollama_tool_plan = AsyncMock(return_value=None)
         return TestClient(self.app)
 

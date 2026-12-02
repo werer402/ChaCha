@@ -3,8 +3,8 @@ import SwiftUI
 struct JuryPanelView: View {
     @Bindable var bank: Bank
     @State private var llmApiKey: String = ""
-    @State private var llmBaseURL: String = "https://xerosharc.site/v1"
-    @State private var llmModel: String = "claude-sonnet-4-6"
+    @State private var llmBaseURL: String = "http://127.0.0.1:8081/v1"
+    @State private var llmModel: String = "qwen3"
     @State private var showKeyPlain = false
     @State private var testingLlm = false
     @State private var llmTestResult: String? = nil
@@ -38,9 +38,9 @@ struct JuryPanelView: View {
             HStack(spacing: 8) {
                 Group {
                     if showKeyPlain {
-                        TextField("Вставьте API-ключ", text: $llmApiKey)
+                        TextField("Ключ (для локального Qwen пусто)", text: $llmApiKey)
                     } else {
-                        SecureField("Вставьте API-ключ", text: $llmApiKey)
+                        SecureField("Ключ (для локального Qwen пусто)", text: $llmApiKey)
                     }
                 }
                 .textInputAutocapitalization(.never)
@@ -56,13 +56,13 @@ struct JuryPanelView: View {
                 .buttonStyle(.plain)
             }
 
-            TextField("https://xerosharc.site/v1", text: $llmBaseURL)
+            TextField("http://127.0.0.1:8081/v1", text: $llmBaseURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.footnote.monospaced())
 
-            TextField("claude-sonnet-4-6", text: $llmModel)
+            TextField("qwen3", text: $llmModel)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.footnote.monospaced())
@@ -71,7 +71,7 @@ struct JuryPanelView: View {
                 saveAndVerifyLlm()
             } label: {
                 HStack {
-                    Label("Сохранить ключ и проверить модель", systemImage: "sparkles")
+                    Label("Сохранить и проверить Qwen", systemImage: "sparkles")
                         .fontWeight(.semibold)
                     if testingLlm {
                         Spacer()
@@ -87,9 +87,9 @@ struct JuryPanelView: View {
                     .foregroundStyle(llmTestOk ? Color.green : Color.red)
             }
         } header: {
-            Text("API нейросети (OpenAI / Claude)")
+            Text("Qwen на ноутбуке")
         } footer: {
-            Text("Ключ сохраняется локально на iPhone (и передаётся на FastAPI-сервер, если он подключён). С этим ключом claude-sonnet-4-6 работает сразу даже без запущенного ноутбука!")
+            Text("Сначала подключите сервер ноутбука ниже. Адрес 127.0.0.1:8081 относится к ноутбуку. Для локального Qwen ключ можно оставить пустым.")
         }
     }
 
@@ -101,18 +101,9 @@ struct JuryPanelView: View {
         testingLlm = true
 
         Task {
-            if bank.isBackendConnected {
-                _ = try? await bank.api.pushLlmConfigToBackend()
-            }
             do {
-                let answer = try await bank.api.directLlmCompletion(
-                    messages: [
-                        ["role": "system", "content": "Отвечай кратко на русском."],
-                        ["role": "user", "content": "Напиши: Готов к работе"],
-                    ],
-                    temperature: 0.1,
-                    timeout: 18.0
-                )
+                _ = try await bank.api.pushLlmConfigToBackend()
+                let answer = try await bank.api.verifyBackendModel()
                 await MainActor.run {
                     llmTestOk = true
                     llmTestResult = "✓ \(bank.api.llmModel) подключена: «\(answer.prefix(80))»"
@@ -133,10 +124,10 @@ struct JuryPanelView: View {
         Section {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(bank.isBackendConnected ? Color.green : (bank.api.hasDirectLlmKey ? Color.blue : Color.orange))
+                    .fill(bank.isBackendConnected ? Color.green : Color.orange)
                     .frame(width: 10, height: 10)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(bank.isBackendConnected ? bank.backendStatusText : (bank.api.hasDirectLlmKey ? "Прямой режим iPhone → \(bank.api.llmModel)" : bank.backendStatusText))
+                    Text(bank.backendStatusText)
                         .font(.subheadline.weight(.semibold))
                     Text("\(bank.ollamaStatusText) · Голос: \(bank.whisperReady ? "Whisper" : "iOS Speech")")
                         .font(.caption)

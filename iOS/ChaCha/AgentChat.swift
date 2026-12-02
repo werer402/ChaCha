@@ -416,19 +416,6 @@ enum AgentRunSheet: Identifiable {
             return
         }
 
-        // Priority 2: Direct iPhone -> xerosharc.site/v1 (claude-sonnet-4-6) ReAct Agent when API key is configured!
-        if !lower.contains("налог"), bank.api.hasDirectLlmKey,
-           let directTuple = await directClaudeReactTurn(text: text, sessionId: sessionUUID, bank: bank),
-           let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
-            let (replyMsg, tag, style) = directTuple
-            threads[curIdx].messages.append(replyMsg)
-            threads[curIdx].tag = tag
-            threads[curIdx].tagStyle = style
-            threads[curIdx].updatedAt = .now
-            promoteThread(at: curIdx)
-            persist()
-            return
-        }
 
         if let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
             let (reply, tag, style) = localGuardedReply(to: text, sessionId: sessionUUID, bank: bank)

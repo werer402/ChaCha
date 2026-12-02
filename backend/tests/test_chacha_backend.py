@@ -5,6 +5,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -32,6 +33,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.app = create_app(store=BankStore(), audit=AuditLogger(audit_path))
         # Isolate unit tests from any live API key stored in local backend/.env
         self.app.state.orchestrator.llm_config.api_key = ""
+        self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
+        self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
         self.client = TestClient(self.app)
 
     def tearDown(self) -> None:
@@ -249,8 +252,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         llm_cfg = self.app.state.orchestrator.llm_config
         llm_cfg.update(
             api_key="sk-test-valid-key-123456",
-            base_url="https://xerosharc.site/v1",
-            model="claude-sonnet-4-6",
+            base_url="http://127.0.0.1:8081/v1",
+            model="qwen3",
             persist_to_env=False,
         )
 
@@ -282,7 +285,7 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        self.assertIn("claude-sonnet-4-6", body["trace"]["engine"])
+        self.assertIn("qwen3", body["trace"]["engine"])
         self.assertIsNotNone(body["draft"])
         self.assertEqual(body["draft"]["amount"], "840.50")
         self.assertEqual(body["draft"]["counterpartyName"], "ООО Альфа")
@@ -298,8 +301,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         llm_cfg = self.app.state.orchestrator.llm_config
         llm_cfg.update(
             api_key="sk-test-valid-key-123456",
-            base_url="https://xerosharc.site/v1",
-            model="claude-sonnet-4-6",
+            base_url="http://127.0.0.1:8081/v1",
+            model="qwen3",
             persist_to_env=False,
         )
 

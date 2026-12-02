@@ -250,9 +250,9 @@ enum BackendError: LocalizedError {
 
 final class BackendClient {
     static let serverURLKey = "ChaCha.iOS.serverURL.v1"
-    static let llmApiKeyKey = "ChaCha.iOS.llmApiKey.v1"
-    static let llmBaseURLKey = "ChaCha.iOS.llmBaseURL.v1"
-    static let llmModelKey = "ChaCha.iOS.llmModel.v1"
+    static let llmApiKeyKey = "ChaCha.iOS.llmApiKey.localQwen.v2"
+    static let llmBaseURLKey = "ChaCha.iOS.llmBaseURL.localQwen.v2"
+    static let llmModelKey = "ChaCha.iOS.llmModel.localQwen.v2"
 
     var baseURLString: String {
         get {
@@ -271,24 +271,21 @@ final class BackendClient {
 
     var llmBaseURL: String {
         get {
-            let v = (UserDefaults.standard.string(forKey: Self.llmBaseURLKey) ?? "https://xerosharc.site/v1").trimmingCharacters(in: .whitespacesAndNewlines)
-            return v.isEmpty ? "https://xerosharc.site/v1" : (v.hasSuffix("/") ? String(v.dropLast()) : v)
+            let v = (UserDefaults.standard.string(forKey: Self.llmBaseURLKey) ?? "http://127.0.0.1:8081/v1").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "http://127.0.0.1:8081/v1" : (v.hasSuffix("/") ? String(v.dropLast()) : v)
         }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmBaseURLKey) }
     }
 
     var llmModel: String {
         get {
-            let v = (UserDefaults.standard.string(forKey: Self.llmModelKey) ?? "claude-sonnet-4-6").trimmingCharacters(in: .whitespacesAndNewlines)
-            return v.isEmpty ? "claude-sonnet-4-6" : v
+            let v = (UserDefaults.standard.string(forKey: Self.llmModelKey) ?? "qwen3").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "qwen3" : v
         }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmModelKey) }
     }
 
-    var hasDirectLlmKey: Bool {
-        let k = llmApiKey
-        return !k.isEmpty && !["ключ", "paste_your_api_key_here", "none"].contains(k.lowercased())
-    }
+    var hasDirectLlmKey: Bool { false }
 
     private func makeURL(_ path: String) throws -> URL {
         let cleanBase = baseURLString.hasSuffix("/") ? String(baseURLString.dropLast()) : baseURLString
@@ -528,35 +525,20 @@ final class BackendClient {
         return try JSONDecoder().decode(RemoteLlmSummary.self, from: data)
     }
 
+    func verifyBackendModel() async throws -> String {
+        var request = URLRequest(url: try makeURL("/api/demo/llm-config/test"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 35
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw BackendError.invalidURL }
+        guard http.statusCode == 200 else {
+            throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
+        }
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return result?["sampleReply"] as? String ?? "Подключено"
+    }
+
     func directLlmCompletion(messages: [[String: String]], temperature: Double = 0.2, timeout: TimeInterval = 35.0) async throws -> String {
-        guard hasDirectLlmKey else {
-            throw BackendError.serverError(401, "Вставьте API-ключ в Пульте жюри")
-        }
-        guard let url = URL(string: "\(llmBaseURL)/chat/completions") else {
-            throw BackendError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeout
-        req.setValue("Bearer \(llmApiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": llmModel,
-            "messages": messages,
-            "temperature": temperature,
-        ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw BackendError.invalidURL }
-        if http.statusCode != 200 {
-            let raw = String(data: data, encoding: .utf8) ?? ""
-            throw BackendError.serverError(http.statusCode, "HTTP \(http.statusCode): \(raw.prefix(160))")
-        }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = root["choices"] as? [[String: Any]],
-              let msg = choices.first?["message"] as? [String: Any],
-              let content = msg["content"] as? String else {
-            throw BackendError.serverError(502, "Пустой ответ от модели")
-        }
-        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw BackendError.serverError(503, "Модель работает через сервер ноутбука. Проверьте подключение к FastAPI.")
     }
 }

@@ -40,7 +40,23 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
 
     @app.get("/api/health")
     async def health() -> dict:
-        ollama = await orchestrator.ollama_status()
+        model_config = orchestrator.llm_config
+        model_ready = False
+        if model_config.is_local:
+            try:
+                import httpx
+                async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+                    result = await client.get(f"{model_config.base_url}/models")
+                    model_ready = result.status_code == 200 and any(
+                        item.get("id") == model_config.model for item in result.json().get("data", [])
+                    )
+            except (httpx.HTTPError, ValueError, TypeError):
+                pass
+        ollama = {"connected": model_ready, "ready": model_ready,
+                  "configuredModel": model_config.model,
+                  "activeModel": model_config.model if model_ready else None,
+                  "availableModels": [model_config.model] if model_ready else [],
+                  "url": model_config.base_url}
         whisper = await speech.status()
         return {
             "status": "ok",

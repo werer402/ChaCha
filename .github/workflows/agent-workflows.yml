@@ -2,7 +2,7 @@ name: Agent workflows
 
 on:
   push:
-    branches: [ios-agent-workflows]
+    branches: [main, ios-agent-workflows]
   workflow_dispatch:
 
 permissions:

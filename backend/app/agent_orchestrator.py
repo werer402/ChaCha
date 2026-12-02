@@ -290,6 +290,10 @@ class AgentOrchestrator:
         }
 
     async def _try_ollama_tool_plan(self, message: str, ctx: SessionContext) -> tuple[str, dict[str, Any]] | None:
+        self.qwen_url = self.llm_config.base_url
+        self.qwen_model = self.llm_config.model
+        self.qwen_key = self.llm_config.api_key
+        self.model_blocked = not planner_allowed(self.qwen_url)
         if self.model_blocked:
             return None
         if self.qwen_url:
@@ -682,7 +686,7 @@ class AgentOrchestrator:
                 return resp
 
         # 4. OpenAI-compatible ReAct agent (when explicitly configured with API key), guarded by Python security checks
-        if self.llm_config.has_valid_key and not template_request:
+        if self.llm_config.configured and planner_allowed(self.llm_config.base_url) and not template_request:
             try:
                 react_resp = await run_claude_react_turn(
                     llm_config=self.llm_config,

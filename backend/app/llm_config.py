@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 import pathlib
 import threading
+from urllib.parse import urlsplit
+from dotenv import dotenv_values
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import httpx
@@ -13,18 +16,7 @@ PLACEHOLDER_KEYS = {"", "paste_your_api_key_here", "ключ", "your_api_key", "
 
 
 def _parse_dotenv(path: pathlib.Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.exists():
-        return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        values[k] = v
-    return values
+    return {key: value for key, value in dotenv_values(path).items() if value is not None}
 
 
 class LlmConfigStore:
@@ -33,17 +25,13 @@ class LlmConfigStore:
         self._lock = threading.RLock()
         dotenv_vals = _parse_dotenv(self.env_path)
 
-        self.api_key: str = os.getenv("CHACHA_LLM_API_KEY") or dotenv_vals.get("CHACHA_LLM_API_KEY", "")
-        self.base_url: str = (
-            os.getenv("CHACHA_LLM_BASE_URL")
-            or dotenv_vals.get("CHACHA_LLM_BASE_URL")
-            or "https://xerosharc.site/v1"
-        ).rstrip("/")
-        self.model: str = (
-            os.getenv("CHACHA_LLM_MODEL")
-            or dotenv_vals.get("CHACHA_LLM_MODEL")
-            or "claude-sonnet-4-6"
-        )
+        def setting(keys: tuple[str, ...], default: str) -> str:
+            return next((os.environ[key] for key in keys if key in os.environ),
+                        next((dotenv_vals[key] for key in keys if key in dotenv_vals), default))
+        self.api_key = setting(("CHACHA_MODEL_API_KEY", "CHACHA_QWEN_API_KEY", "CHACHA_LLM_API_KEY"), "")
+        self.base_url = setting(("CHACHA_MODEL_BASE_URL", "CHACHA_QWEN_BASE_URL", "CHACHA_LLM_BASE_URL"),
+                                "http://127.0.0.1:8081/v1").rstrip("/")
+        self.model = setting(("CHACHA_MODEL_NAME", "CHACHA_QWEN_MODEL", "CHACHA_LLM_MODEL"), "qwen3")
         try:
             self.temperature: float = float(
                 os.getenv("CHACHA_LLM_TEMPERATURE")
@@ -59,6 +47,15 @@ class LlmConfigStore:
         return bool(cleaned) and cleaned.lower() not in PLACEHOLDER_KEYS
 
     @property
+    def is_local(self) -> bool:
+        address = urlsplit(self.base_url)
+        return address.scheme in {"http", "https"} and address.hostname in {"localhost", "127.0.0.1", "::1"} and not address.username
+
+    @property
+    def configured(self) -> bool:
+        return self.is_local or self.has_valid_key
+
+    @property
     def masked_key(self) -> str:
         if not self.has_valid_key:
             return "не задан"
@@ -69,8 +66,8 @@ class LlmConfigStore:
 
     def public_summary(self) -> dict[str, Any]:
         return {
-            "configured": self.has_valid_key,
-            "maskedKey": self.masked_key,
+            "configured": self.configured,
+            "maskedKey": "не требуется" if self.is_local and not self.has_valid_key else self.masked_key,
             "baseUrl": self.base_url,
             "model": self.model,
             "temperature": self.temperature,
@@ -87,7 +84,7 @@ class LlmConfigStore:
         persist_to_env: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
-            if api_key is not None and api_key.strip():
+            if api_key is not None:
                 self.api_key = api_key.strip()
             if base_url is not None and base_url.strip():
                 self.base_url = base_url.strip().rstrip("/")
@@ -101,14 +98,26 @@ class LlmConfigStore:
             return self.public_summary()
 
     def _write_env_file(self) -> None:
-        content = (
-            "# Конфигурация OpenAI-совместимого API для ИИ-агента ChaCha (.env в .gitignore)\n"
-            f"CHACHA_LLM_API_KEY={self.api_key}\n"
-            f"CHACHA_LLM_BASE_URL={self.base_url}\n"
-            f"CHACHA_LLM_MODEL={self.model}\n"
-            f"CHACHA_LLM_TEMPERATURE={self.temperature}\n"
-        )
-        self.env_path.write_text(content, encoding="utf-8")
+        # Replace model fields atomically while retaining SMS, Whisper and demo settings.
+        values = {
+            "CHACHA_MODEL_API_KEY": self.api_key,
+            "CHACHA_MODEL_BASE_URL": self.base_url,
+            "CHACHA_MODEL_NAME": self.model,
+            "CHACHA_LLM_TEMPERATURE": str(self.temperature),
+        }
+        old = self.env_path.read_text(encoding="utf-8").splitlines() if self.env_path.exists() else []
+        model_keys = set(values) | {"CHACHA_QWEN_BASE_URL", "CHACHA_QWEN_MODEL", "CHACHA_QWEN_API_KEY",
+                                   "CHACHA_LLM_BASE_URL", "CHACHA_LLM_MODEL", "CHACHA_LLM_API_KEY"}
+        lines = [line for line in old if line.partition("=")[0].strip() not in model_keys]
+        lines.extend(f"{key}={value!r}" for key, value in values.items())
+        self.env_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile("w", dir=self.env_path.parent, delete=False, encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+            temporary = pathlib.Path(file.name)
+        try:
+            temporary.replace(self.env_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     async def chat_completion(
         self,
@@ -117,7 +126,7 @@ class LlmConfigStore:
         temperature: float | None = None,
         timeout: float = 35.0,
     ) -> str:
-        if not self.has_valid_key:
+        if not self.configured:
             raise RuntimeError("API-ключ не задан (укажите CHACHA_LLM_API_KEY в backend/.env или в Пульте жюри)")
 
         temp = self.temperature if temperature is None else temperature
@@ -127,26 +136,29 @@ class LlmConfigStore:
             from openai import AsyncOpenAI  # type: ignore
 
             client = AsyncOpenAI(
-                api_key=self.api_key,
+                api_key=self.api_key if self.has_valid_key else "local-qwen",
                 base_url=self.base_url,
                 timeout=timeout,
+                http_client=httpx.AsyncClient(trust_env=False),
             )
-            response = await client.chat.completions.create(
-                model=self.model,
-                messages=messages,  # type: ignore[arg-type]
-                temperature=temp,
-            )
+            async with client:
+                response = await client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,  # type: ignore[arg-type]
+                    temperature=temp,
+                    max_tokens=900,
+                )
             content = response.choices[0].message.content or ""
             return content.strip()
         except ImportError:
             pass
 
         # 2. Direct httpx fallback if openai SDK is not installed in venv
-        async with httpx.AsyncClient(timeout=timeout) as http:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as http:
             resp = await http.post(
                 f"{self.base_url}/chat/completions",
                 headers={
-                    "Authorization": f"Bearer {self.api_key}",
+                    "Authorization": f"Bearer {self.api_key if self.has_valid_key else 'local-qwen'}",
                     "Content-Type": "application/json",
                 },
                 json={

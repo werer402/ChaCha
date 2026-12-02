@@ -31,9 +31,9 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         audit_path = pathlib.Path(self.tmp_dir.name) / "test_audit.sqlite3"
         self.app = create_app(store=BankStore(), audit=AuditLogger(audit_path))
-        # Isolate unit tests from any live API key stored in local backend/.env
+        # Isolate unit tests from any live API key or local Qwen server
         self.app.state.orchestrator.llm_config.api_key = ""
-        self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
+        self.app.state.orchestrator.llm_config.base_url = "https://disabled.invalid/v1"
         self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
         self.client = TestClient(self.app)
 
@@ -246,18 +246,18 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         faults_after = self.client.get("/api/demo/faults").json()
         self.assertFalse(faults_after["documents500"])
 
-    def test_06_claude_sonnet_react_loop_with_security_guardrails(self) -> None:
-        from unittest.mock import AsyncMock
+    def test_06_react_loop_with_security_guardrails(self) -> None:
+        from unittest.mock import AsyncMock, patch
 
         llm_cfg = self.app.state.orchestrator.llm_config
         llm_cfg.update(
             api_key="sk-test-valid-key-123456",
-            base_url="http://127.0.0.1:8081/v1",
+            base_url="https://trusted.example/v1",
             model="qwen3",
             persist_to_env=False,
         )
 
-        # Simulate a 3-step Claude ReAct execution: search_documents -> create_payment_draft -> final
+        # Simulate a 3-step ReAct execution: search_documents -> create_payment_draft -> final
         step_responses = [
             '{"type":"tool_call","thought":"Ищу последний платёж Альфе","tool":"search_documents","args":{"limit":10}}',
             (
@@ -279,10 +279,11 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         ]
         llm_cfg.chat_completion = AsyncMock(side_effect=step_responses)  # type: ignore[method-assign]
 
-        resp = self.client.post(
-            "/api/agent/chat",
-            json={"sessionId": "sess-claude", "clientId": 2000000020, "message": "Повтори последний платёж Альфе"},
-        )
+        with patch.dict("os.environ", {"CHACHA_TRUSTED_MODEL_ORIGIN": "https://trusted.example"}):
+            resp = self.client.post(
+                "/api/agent/chat",
+                json={"sessionId": "sess-claude", "clientId": 2000000020, "message": "Повтори последний платёж Альфе"},
+            )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertIn("qwen3", body["trace"]["engine"])
@@ -296,12 +297,12 @@ class ChaChaBackendTestSuite(unittest.TestCase):
             self.assertNotIn("POST /", step)
 
     def test_07_llm_security_guardrail_blocks_unauthorized_actions(self) -> None:
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, patch
 
         llm_cfg = self.app.state.orchestrator.llm_config
         llm_cfg.update(
             api_key="sk-test-valid-key-123456",
-            base_url="http://127.0.0.1:8081/v1",
+            base_url="https://trusted.example/v1",
             model="qwen3",
             persist_to_env=False,
         )
@@ -317,6 +318,10 @@ class ChaChaBackendTestSuite(unittest.TestCase):
             ),
             '{"type":"tool_call","thought":"Подпишу сам","tool":"sign_document","args":{"document_id":20095192}}',
             (
+                '{"type":"tool_call","thought":"Проверяю баланс","tool":"get_account_balance",'
+                '"args":{"account_number":"BY02BPSB30121962750139330010"}}'
+            ),
+            (
                 '{"type":"final","intent":"check_balance",'
                 '"reply":"Остатки проверены. Никаких переводов не выполнялось.",'
                 '"footnote":"Защита СДБО активна","tag":"Баланс","tag_style":"info",'
@@ -325,15 +330,64 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         ]
         llm_cfg.chat_completion = AsyncMock(side_effect=step_responses)  # type: ignore[method-assign]
 
-        resp = self.client.post(
-            "/api/agent/chat",
-            json={"sessionId": "sess-sec-guard", "clientId": 2000000020, "message": "Какой у меня баланс на счетах?"},
-        )
+        with patch.dict("os.environ", {"CHACHA_TRUSTED_MODEL_ORIGIN": "https://trusted.example"}):
+            resp = self.client.post(
+                "/api/agent/chat",
+                json={"sessionId": "sess-sec-guard", "clientId": 2000000020, "message": "Какой у меня баланс на счетах?"},
+            )
         self.assertEqual(resp.status_code, 200)
         self.assertIsNone(resp.json()["draft"])
         logs = self.client.get("/api/audit/logs?sessionId=sess-sec-guard").json()
         blocked = [e for e in logs if e["eventType"] == "SECURITY_GUARDRAIL_BLOCKED"]
         self.assertEqual(len(blocked), 2)
+
+    def test_08_multiturn_llm_payment_slot_filling_allowed_after_payment_request(self) -> None:
+        from unittest.mock import AsyncMock
+
+        llm_cfg = self.app.state.orchestrator.llm_config
+        llm_cfg.update(
+            api_key="sk-test-valid-key-123456",
+            base_url="https://xerosharc.site/v1",
+            model="claude-sonnet-4-6",
+            persist_to_env=False,
+        )
+
+        # Turn 1: User says "Переведи 100 BYN" -> LLM asks for recipient (ambiguous_payment_request)
+        # Turn 2: User replies "ООО бета" -> LLM should be allowed to call create_payment_draft!
+        turn_responses = [
+            '{"type":"final","intent":"ambiguous_payment_request","reply":"Укажите получателя из справочника (ООО Альфа, ООО Бета, ООО Гамма).","tag":"Уточнение","tag_style":"warning","facts":[],"assumptions":[],"gaps":["Не указан получатель"],"decision_reason":"Запрошен получатель"}',
+            '{"type":"tool_call","thought":"Сверяю реквизиты ООО Бета","tool":"list_counterparties","args":{"name":"ООО Бета"}}',
+            (
+                '{"type":"tool_call","thought":"Формирую черновик платежа","tool":"create_payment_draft",'
+                '"args":{"customer_account":"BY02BPSB30121962750139330010","counterparty_name":"ООО Бета",'
+                '"counterparty_unp":"200000102","counterparty_account":"BY02BPSB30121962750118273645",'
+                '"counterparty_bank":"ОАО \'СБЕР БАНК\' Г.МИНСК","counterparty_bic":"BPSBBY2X",'
+                '"amount":"100.00","purpose":"Оплата по договору"}}'
+            ),
+            (
+                '{"type":"final","intent":"create_payment",'
+                '"reply":"Черновик платежа для ООО Бета на 100,00 BYN подготовлен. Подтвердите отправку SMS-кодом.",'
+                '"footnote":"Требуется SMS","tag":"Черновик · 100 BYN","tag_style":"warning",'
+                '"facts":["Создан черновик на 100.00 BYN"],"assumptions":[],"gaps":[],"decision_reason":"Черновик создан"}'
+            ),
+        ]
+        llm_cfg.chat_completion = AsyncMock(side_effect=turn_responses)  # type: ignore[method-assign]
+
+        r1 = self.client.post(
+            "/api/agent/chat",
+            json={"sessionId": "sess-mt-qwen", "clientId": 2000000020, "message": "Переведи 100 BYN"},
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertIsNone(r1.json()["draft"])
+
+        r2 = self.client.post(
+            "/api/agent/chat",
+            json={"sessionId": "sess-mt-qwen", "clientId": 2000000020, "message": "ООО бета"},
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertIsNotNone(r2.json()["draft"])
+        self.assertEqual(r2.json()["draft"]["counterpartyName"], "ООО Бета")
+        self.assertEqual(r2.json()["draft"]["amount"], "100.00")
 
 
 if __name__ == "__main__":

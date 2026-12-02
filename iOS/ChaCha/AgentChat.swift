@@ -80,127 +80,169 @@ struct SmsBannerNotification: Identifiable, Equatable {
     let code: String
 }
 
-// MARK: - Voice Recorder (Whisper Backend + On-Device Speech Fallback)
+// MARK: - Native iPhone Voice Input (Live Apple Speech Recognizer)
 
 @Observable final class VoiceInputController {
     var isRecording = false
     var isTranscribing = false
     var errorText: String? = nil
 
-    private var recorder: AVAudioRecorder?
-    private var recordingURL: URL?
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var latestTranscript: String = ""
+    private var basePrefix: String = ""
+    private var sessionToken: UUID = UUID()
+    private var hasLoggedAuditForSession = false
 
     @MainActor
-    func toggleRecording(bank: Bank, onRecognized: @escaping (String) -> Void) async {
+    func toggleRecording(bank: Bank, existingText: String = "", onTextUpdate: @escaping (String) -> Void) async {
         if isRecording {
-            await stopAndTranscribe(bank: bank, onRecognized: onRecognized)
+            stopRecording(bank: bank)
         } else {
-            await startRecording()
+            await startRecording(bank: bank, existingText: existingText, onTextUpdate: onTextUpdate)
         }
     }
 
     @MainActor
-    private func startRecording() async {
+    private func startRecording(bank: Bank, existingText: String, onTextUpdate: @escaping (String) -> Void) async {
         errorText = nil
-        let session = AVAudioSession.sharedInstance()
-        let allowed: Bool
+
+        let micAllowed: Bool
         if #available(iOS 17.0, *) {
-            allowed = await AVAudioApplication.requestRecordPermission()
+            micAllowed = await AVAudioApplication.requestRecordPermission()
         } else {
-            allowed = await withCheckedContinuation { cont in
-                session.requestRecordPermission { cont.resume(returning: $0) }
+            micAllowed = await withCheckedContinuation { cont in
+                AVAudioSession.sharedInstance().requestRecordPermission { cont.resume(returning: $0) }
             }
         }
-        guard allowed else {
+        guard micAllowed else {
             errorText = "Разрешите доступ к микрофону в Настройках iPhone."
             return
         }
 
+        let speechAuth = await withCheckedContinuation { (cont: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0) }
+        }
+        guard speechAuth == .authorized else {
+            errorText = "Разрешите распознавание речи в Настройках iPhone → Конфиденциальность."
+            return
+        }
+
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ru-RU"))
+            ?? SFSpeechRecognizer(locale: Locale.current)
+        guard let recognizer, recognizer.isAvailable else {
+            errorText = "Встроенное распознавание речи iPhone сейчас недоступно."
+            return
+        }
+
+        cleanupAudioAndTask()
+
+        let token = UUID()
+        sessionToken = token
+        latestTranscript = ""
+        hasLoggedAuditForSession = false
+        let trimmedPrefix = existingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        basePrefix = trimmedPrefix.isEmpty ? "" : trimmedPrefix + " "
+
         do {
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            try session.setActive(true)
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("chacha-voice-\(UUID().uuidString).m4a")
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            request.contextualStrings = [
+                "ООО Альфа", "ООО Бета", "ООО Гамма", "BYN", "УНП", "IBAN",
+                "платёж", "переведи", "повтори", "прогноз", "баланс", "Сбер Банк",
             ]
-            let rec = try AVAudioRecorder(url: url, settings: settings)
-            rec.record(forDuration: 20.0)
-            recorder = rec
-            recordingURL = url
+            recognitionRequest = request
+
+            let inputNode = audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+                request.append(buffer)
+            }
+
+            audioEngine.prepare()
+            try audioEngine.start()
             isRecording = true
+
+            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionToken == token else { return }
+
+                    if let result {
+                        let spoken = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !spoken.isEmpty {
+                            self.latestTranscript = spoken
+                            onTextUpdate(self.basePrefix + spoken)
+                        }
+                        if result.isFinal {
+                            self.finishAuditIfNeeded(bank: bank)
+                            self.cleanupAudioAndTask()
+                            self.isRecording = false
+                        }
+                    }
+
+                    if let error {
+                        // Ignore normal cancellation error when user taps Stop
+                        let nsErr = error as NSError
+                        let isCancelled = nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 216 || nsErr.code == 209 || nsErr.code == 1110)
+                        if self.isRecording && !isCancelled && self.latestTranscript.isEmpty {
+                            self.errorText = "Не удалось распознать речь — попробуйте говорить чуть ближе к микрофону."
+                        }
+                        self.finishAuditIfNeeded(bank: bank)
+                        self.cleanupAudioAndTask()
+                        self.isRecording = false
+                    }
+                }
+            }
         } catch {
-            errorText = "Не удалось запустить запись микрофона."
+            cleanupAudioAndTask()
+            isRecording = false
+            errorText = "Не удалось запустить диктовку iPhone."
         }
     }
 
     @MainActor
-    private func stopAndTranscribe(bank: Bank, onRecognized: @escaping (String) -> Void) async {
-        recorder?.stop()
-        recorder = nil
+    func stopRecording(bank: Bank) {
+        guard isRecording || audioEngine.isRunning else { return }
         isRecording = false
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        finishAuditIfNeeded(bank: bank)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        recognitionTask?.finish()
+        recognitionTask = nil
+        recognitionRequest = nil
+    }
 
-        guard let url = recordingURL else { return }
-        defer { try? FileManager.default.removeItem(at: url) }
+    @MainActor
+    private func finishAuditIfNeeded(bank: Bank) {
+        guard !hasLoggedAuditForSession, !latestTranscript.isEmpty else { return }
+        hasLoggedAuditForSession = true
+        bank.appendLocalAudit(
+            eventType: "VOICE_TRANSCRIBED",
+            summary: "Встроенная диктовка iPhone: «\(latestTranscript)»"
+        )
+    }
 
-        isTranscribing = true
-        defer { isTranscribing = false }
-
-        // 1. Try Whisper endpoint on FastAPI backend first
-        if let text = try? await bank.api.transcribeAudio(fileURL: url), !text.isEmpty {
-            bank.appendLocalAudit(
-                eventType: "VOICE_TRANSCRIBED",
-                summary: "Whisper распознал голосовой запрос: «\(text)»",
-                method: "POST",
-                endpoint: "/api/agent/transcribe",
-                statusCode: 200
-            )
-            onRecognized(text)
-            return
+    @MainActor
+    private func cleanupAudioAndTask() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
         }
-
-        // 2. Fallback to Apple on-device Russian Speech recognizer
-        let speechAuth = await withCheckedContinuation { (cont: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
-            SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0) }
-        }
-        guard speechAuth == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ru-RU")),
-              recognizer.isAvailable else {
-            errorText = "Сервер Whisper не подключён и системное распознавание речи не разрешено."
-            return
-        }
-
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        do {
-            let recognized = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                var finished = false
-                recognizer.recognitionTask(with: request) { result, err in
-                    if finished { return }
-                    if let err {
-                        finished = true
-                        cont.resume(throwing: err)
-                    } else if let result, result.isFinal {
-                        finished = true
-                        cont.resume(returning: result.bestTranscription.formattedString)
-                    }
-                }
-            }
-            let cleaned = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty {
-                bank.appendLocalAudit(
-                    eventType: "VOICE_TRANSCRIBED",
-                    summary: "Распознан голосовой запрос: «\(cleaned)»"
-                )
-                onRecognized(cleaned)
-            } else {
-                errorText = "Речь не распознана — попробуйте сказать чуть громче."
-            }
-        } catch {
-            errorText = "Не удалось распознать запись. Попробуйте ещё раз."
-        }
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
 
@@ -1828,7 +1870,7 @@ struct AgentChatView: View {
                 VStack(spacing: 5) {
                     Text("Новый чат · \(bank.activeClient.shortTitle)")
                         .font(.headline)
-                    Text("Текстом или голосом через Whisper: поиск операций, подготовка платежа по SMS и финансовый прогноз.")
+                    Text("Текстом или встроенным голосом iPhone: поиск операций, подготовка платежа по SMS и финансовый прогноз.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -2457,7 +2499,7 @@ struct AgentChatView: View {
         HStack(spacing: 8) {
             Button {
                 Task {
-                    await voice.toggleRecording(bank: bank) { text in
+                    await voice.toggleRecording(bank: bank, existingText: input) { text in
                         input = text
                     }
                 }
@@ -2476,9 +2518,9 @@ struct AgentChatView: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(voice.isRecording ? "Остановить запись" : "Голосовой ввод Whisper")
+            .accessibilityLabel(voice.isRecording ? "Остановить диктовку" : "Голосовой ввод iPhone")
 
-            TextField(voice.isRecording ? "Говорите… нажмите стоп для расшифровки" : "Задайте вопрос агенту...", text: $input, axis: .vertical)
+            TextField(voice.isRecording ? "Слушаю… говорите" : "Задайте вопрос агенту...", text: $input, axis: .vertical)
                 .lineLimit(1...4)
                 .font(.subheadline)
                 .focused($inputFocused)
@@ -2510,9 +2552,15 @@ struct AgentChatView: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 12)
+        .onDisappear {
+            voice.stopRecording(bank: bank)
+        }
     }
 
     private func sendCurrentInput() {
+        if voice.isRecording {
+            voice.stopRecording(bank: bank)
+        }
         let text = input
         input = ""
         inputFocused = false

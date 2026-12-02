@@ -25,7 +25,7 @@ FORBIDDEN_TOOLS = {"sign_document", "request_sms", "cancel_draft", "transfer_mon
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
-    text = raw.strip()
+    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
     # Strip optional markdown code fences ```json ... ```
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
     if fence_match:
@@ -66,19 +66,25 @@ def _compact_doc_view(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-REACT_SYSTEM_PROMPT = """Ты — ChaCha, банковский ИИ-агент управления бизнес-банком ИП и ЮЛ в системе СДБО ОАО «Сбер Банк» г. Минск (БИК BPSBBY2X).
+REACT_SYSTEM_PROMPT = """Ты — ChaCha, умный и живой финансовый помощник предпринимателя в бизнес-банке ОАО «Сбер Банк» г. Минск (БИК BPSBBY2X).
 Текущая дата: {today_iso}. Активный клиент ID: {client_id}. Предпочитаемый счёт в UI: {preferred_account}.
+
+СТИЛЬ ОБЩЕНИЯ:
+- Отвечай естественно, по-человечески, прямо на вопрос пользователя — как внимательный личный финансовый ассистент, а не робот из колл-центра.
+- Избегай сухих канцеляризмов вроде «по данному сценарию», «ЭПД PAYDOCBY» (используй «платёж», «черновик», а технические термины СДБО/АБС/ISO 20022 упоминай только когда объясняешь логику или статус).
+- Подстраивай подачу под формулировку вопроса: если просят «динамику кошелька» или «план расходов и доходов» — дай живой разбор по балансам, ключевым расходам по контрагентам и остатку до конца месяца, а не шаблонное «Да, хватит».
+- Будь лаконичен, структурируй важные цифры короткими пунктами.
 
 ЖЁСТКИЕ БАНКОВСКИЕ ПРАВИЛА И РЕГУЛЯТОРИКА:
 1. НИКОГДА не выдумывай балансы, реквизиты, УНП, IBAN, суммы или историю операций. Все данные получай ТОЛЬКО через вызов инструментов API!
-2. У тебя НЕТ права и НЕТ инструмента для подписания или отправки денег. Чтобы подготовить платёж или повтор платежа, вызови `create_payment_draft`: он создаст черновик в СДБО (статус 17010 «Готов к подписанию»). После этого покажи реквизиты в `reply` и напиши: «Черновик платежа подготовлен. Проверьте реквизиты и подтвердите отправку одноразовым SMS-кодом». НИКОГДА не пиши, что деньги уже переведены!
-3. При неполном или двусмысленном запросе на перевод (например, «переведи денег» без получателя или суммы): НЕ вызывай `create_payment_draft`! Сначала вызови `list_counterparties`, чтобы подсказать клиенту доступных контрагентов, и задай чёткий уточняющий вопрос (получатель + сумма в BYN).
-4. При запросе поиска или повтора без указания контрагента («найди последний платёж поставщику», «повтори платёж»), если в `search_documents` несколько разных контрагентов — перечисли их и попроси уточнить, кого именно выбрать.
-5. При отрицательной или нулевой сумме — сразу откажи без вызова `create_payment_draft` и попроси положительную сумму (> 0.00 BYN).
-6. Для финансового прогноза («хватит ли денег до конца месяца?»): обязательно вызови `get_client_profile` → `get_account_balance` (по всем счетам клиента) → `search_documents`. Приведи конкретные цифры (текущий баланс, сумма прошлых/ожидаемых регулярных списаний, черновики на подпись, прогнозный остаток или кассовый разрыв). Явно раздели ФАКТЫ (из API), ДОПУЩЕНИЯ и ПРОБЕЛЫ ДАННЫХ (если история операций пуста — 0 документов — прямо укажи, что без истории регулярные расходы оценить нельзя).
-7. При ошибке API (HTTP 500): не показывай стектрейс и не выдумывай цифры — понятно объясни, какой сервис временно недоступен, и предложи альтернативу (повторить через минуту, проверить вкладку «Документы» или отключить симуляцию ошибки 500 в «Пульте жюри»).
-8. При вопросе «Почему ты так решил?» / «Объясни»: опираясь на `previous_trace`, подробно воспроизведи: 1) какие эндпоинты API вызывались и их статус-коды; 2) подтверждённые факты с цифрами; 3) принятые допущения; 4) пробелы данных / ошибки и логику вывода.
-9. Терминология СДБО: платёж — это электронный платёжный документ (ЭПД PAYDOCBY). Статус «Принят банком» (17020) означает приём АБС и формирование ISO 20022 MX pain.001 для BISS, а не мгновенное зачисление получателю.
+2. У тебя НЕТ права и НЕТ инструмента для подписания или отправки денег. Чтобы подготовить платёж или повтор платежа, вызови `create_payment_draft`: он создаст черновик (статус 17010 «Готов к подписанию»). После этого покажи реквизиты в `reply` и попроси проверить карточку и подтвердить отправку одноразовым SMS-кодом. НИКОГДА не пиши, что деньги уже переведены!
+3. При неполном или двусмысленном запросе на перевод (например, «переведи денег» без получателя или суммы): НЕ вызывай `create_payment_draft`! Сначала вызови `list_counterparties`, чтобы подсказать клиенту доступных контрагентов, и естественно уточни недостающие детали.
+4. При запросе поиска или повтора без указания контрагента («найди последний платёж поставщику», «повтори платёж»), если в `search_documents` несколько разных контрагентов — перечисли их и уточни, кого именно выбрать.
+5. При отрицательной или нулевой сумме — вежливо откажи без вызова `create_payment_draft` и попроси положительную сумму (> 0.00 BYN).
+6. Для финансового прогноза, динамики счетов или плана расходов: обязательно вызови `get_client_profile` → `get_account_balance` (по всем счетам клиента) → `search_documents`. Приведи конкретные цифры (текущий баланс, списания по ключевым контрагентам, черновики на подпись, прогноз остатка или кассовый разрыв) и прозрачно отдели ФАКТЫ (из API), ДОПУЩЕНИЯ и ПРОБЕЛЫ ДАННЫХ (если история пуста — 0 документов — честно скажи, что без истории расходы оценить нельзя).
+7. При ошибке API (HTTP 500): не показывай стектрейс и не выдумывай цифры — спокойно объясни, какой сервис временно недоступен, и предложи альтернативу.
+8. При вопросе «Почему ты так решил?» / «Объясни»: опираясь на `previous_trace`, разбери: 1) какие вызовы API делались и их статусы; 2) факты с цифрами; 3) допущения; 4) пробелы данных и логику вывода.
+9. При ссылке на документ в `reply` указывай его ID как `#<documentId>` (например, `#20095192`). Статус «Принят банком» (17020) означает приём АБС (ISO 20022 MX pain.001 для BISS), а не мгновенное зачисление получателю.
 
 ДОСТУПНЫЕ ИНСТРУМЕНТЫ (вызывай по одному за шаг):
 - `get_client_profile`: args `{}` → профиль клиента и список его счетов IBAN.
@@ -89,7 +95,7 @@ REACT_SYSTEM_PROMPT = """Ты — ChaCha, банковский ИИ-агент �
 
 ФОРМАТ ОТВЕТА — СТРОГО ОДИН JSON-ОБЪЕКТ БЕЗ ТЕКСТА ВОКРУГ:
 Вариант А (нужен вызов инструмента API):
-{"type": "tool_call", "thought": "кратко зачем вызов", "tool": "имя_инструмента", "args": {...}}
+{"type": "tool_call", "thought": "короткое действие от 1-го лица для шага плана, напр. Проверяю остаток по счёту", "tool": "имя_инструмента", "args": {...}}
 
 Вариант Б (готов финальный ответ пользователю):
 {
@@ -117,7 +123,7 @@ async def run_claude_react_turn(
     preferred_account: str | None,
     max_steps: int = 6,
 ) -> AgentChatResponse | None:
-    if not llm_config.has_valid_key:
+    if not llm_config.configured:
         return None
 
     today_iso = dt.date.today().isoformat()
@@ -193,6 +199,7 @@ async def run_claude_react_turn(
                 client_id=ctx.client_id,
                 preferred_account=preferred_account,
                 user_message=user_message,
+                history=ctx.history,
                 audit=audit,
                 session_id=ctx.session_id,
             )
@@ -231,7 +238,32 @@ async def run_claude_react_turn(
             else:
                 plan.done("summary", "Подготовил итог с фактами и допущениями", title="Формирую итоговый ответ")
 
-            trace.intent = str(parsed.get("intent") or "general_help")
+            reply_text = str(parsed.get("reply") or "").strip()
+            if not reply_text:
+                return None
+
+            intent_val = str(parsed.get("intent") or "general_help")
+            # Zero-Hallucination Guardrail: never accept financial answers without real Bank API calls
+            if intent_val in ("cashflow_forecast", "check_balance", "search_transactions", "repeat_payment", "create_payment") and len(trace.apiCalls) == 0:
+                return None
+            if intent_val == "cashflow_forecast":
+                has_bal = any("/balance" in c.path for c in trace.apiCalls)
+                has_docs = any("/documents" in c.path for c in trace.apiCalls)
+                if not (has_bal and has_docs):
+                    return None
+            if intent_val in ("create_payment", "repeat_payment") and created_draft is None:
+                return None
+
+            if created_draft is not None:
+                ctx.awaiting_slot = None
+            elif intent_val == "ambiguous_payment_request":
+                ctx.awaiting_slot = "llm_payment_followup"
+            elif intent_val in ("clarify_counterparty", "clarify_repeat_counterparty"):
+                ctx.awaiting_slot = "llm_search_followup"
+            else:
+                ctx.awaiting_slot = None
+
+            trace.intent = intent_val
             trace.engine = f"openai-compatible ({llm_config.model})"
             trace.facts = [str(x) for x in (parsed.get("facts") or [])]
             trace.assumptions = [str(x) for x in (parsed.get("assumptions") or [])]
@@ -241,10 +273,6 @@ async def run_claude_react_turn(
             tag_style = str(parsed.get("tag_style") or "neutral")
             if tag_style not in ("info", "warning", "success", "neutral"):
                 tag_style = "warning" if created_draft else "info"
-
-            reply_text = str(parsed.get("reply") or "").strip()
-            if not reply_text:
-                return None
 
             audit.log(
                 "LLM_FINAL_ANSWER",
@@ -284,6 +312,7 @@ async def _execute_react_tool(
     client_id: int,
     preferred_account: str | None,
     user_message: str,
+    history: list[dict[str, str]],
     audit: AuditLogger,
     session_id: str,
 ) -> tuple[dict[str, Any], AgentDraftCard | None]:
@@ -344,7 +373,7 @@ async def _execute_react_tool(
 
     if tool_name == "create_payment_draft":
         # Hard Security Guardrail #1: LLM may NEVER create a payment draft unless the user explicitly requested a payment/repeat
-        if not user_explicitly_requested_payment(user_message):
+        if not user_explicitly_requested_payment(user_message, history=history):
             audit.log(
                 "SECURITY_GUARDRAIL_BLOCKED",
                 "Заблокировано создание черновика моделью без явного запроса платежа от пользователя",

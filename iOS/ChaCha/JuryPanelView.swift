@@ -56,13 +56,13 @@ struct JuryPanelView: View {
                 .buttonStyle(.plain)
             }
 
-            TextField("http://127.0.0.1:8081/v1", text: $llmBaseURL)
+            TextField("http://127.0.0.1:8081/v1 или http://IP_ПК:8081/v1", text: $llmBaseURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.footnote.monospaced())
 
-            TextField("qwen3", text: $llmModel)
+            TextField("qwen3-8b", text: $llmModel)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.footnote.monospaced())
@@ -87,9 +87,9 @@ struct JuryPanelView: View {
                     .foregroundStyle(llmTestOk ? Color.green : Color.red)
             }
         } header: {
-            Text("Qwen на ноутбуке")
+            Text("Локальный Qwen (ноутбук или ПК в сети)")
         } footer: {
-            Text("Сначала подключите сервер ноутбука ниже. Адрес 127.0.0.1:8081 относится к ноутбуку. Для локального Qwen ключ можно оставить пустым.")
+            Text("Сначала подключите FastAPI-сервер ниже. Можно указать 127.0.0.1:8081/v1 (на том же ноутбуке) или адрес другого ПК в локальной сети (например http://192.168.1.50:8081/v1) и модель qwen3-8b / qwen3-14b. Ключ не нужен.")
         }
     }
 
@@ -129,7 +129,7 @@ struct JuryPanelView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bank.backendStatusText)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(bank.ollamaStatusText) · Голос: \(bank.whisperReady ? "Whisper" : "iOS Speech")")
+                    Text("\(bank.ollamaStatusText) · Голос: iPhone (встроенный)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -21,7 +21,7 @@ from .document_templates import TEMPLATES, template_fields
 from .input_validation import classify_non_banking_input
 from .progress import PlanTracker, progress
 from .payment_input import PAYMENT_QUERY, resolve_payee, split_payment
-from .llm_config import LlmConfigStore
+from .llm_config import LlmConfigStore, is_private_or_loopback_host
 from .llm_react_agent import run_claude_react_turn
 from .schemas import (
     AgentChatResponse,
@@ -134,7 +134,7 @@ OLLAMA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_balance_and_forecast",
-            "description": "Проверить баланс счетов клиента и рассчитать финансовый прогноз до конца месяца на основе истории регулярных списаний.",
+            "description": "Проверить баланс счетов клиента, динамику кошелька/расходов и рассчитать финансовый прогноз до конца месяца на основе истории операций.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -168,14 +168,19 @@ OLLAMA_TOOLS: list[dict[str, Any]] = [
 
 
 def planner_allowed(address: str) -> bool:
-    """Only allow loopback or an explicitly configured origin inside the trusted contour."""
+    """Allow loopback, private LAN hosts (local contour), or an explicitly configured trusted origin."""
     try:
         url = urlsplit(address)
         origin = f"{url.scheme}://{url.netloc}".lower()
         trusted = os.getenv("CHACHA_TRUSTED_MODEL_ORIGIN", "").rstrip("/").lower()
-        return (url.scheme in {"http", "https"} and not url.username and not url.password
-                and not url.query and not url.fragment
-                and (url.hostname in {"127.0.0.1", "::1", "localhost"} or bool(trusted and trusted == origin)))
+        return (
+            url.scheme in {"http", "https"}
+            and not url.username
+            and not url.password
+            and not url.query
+            and not url.fragment
+            and (is_private_or_loopback_host(url.hostname) or bool(trusted and trusted == origin))
+        )
     except ValueError:
         return False
 
@@ -387,6 +392,7 @@ class AgentOrchestrator:
             text,
             awaiting_slot=ctx.awaiting_slot,
             has_pending_draft=has_active_draft,
+            has_history=bool(ctx.history),
         )
         if non_bank is not None:
             trace.intent = non_bank.intent
@@ -672,21 +678,26 @@ class AgentOrchestrator:
                 resp = await self._exec_search_transactions(
                     bank, ctx, trace, counterparty_hint=text, date_from=date_from, date_to=date_to,
                     preferred_account=preferred_account)
-
                 ctx.last_trace = resp.trace
+                ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
                 return resp
             if slot_mode == "repeat_counterparty":
                 ctx.awaiting_slot = None
                 resp = await self._exec_repeat_payment(bank, ctx, trace, counterparty_hint=text, override_amount=None, preferred_account=preferred_account)
                 ctx.last_trace = resp.trace
+                ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
                 return resp
             if slot_mode == "payment_details":
                 resp = await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
                 ctx.last_trace = resp.trace
+                ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
                 return resp
+            # For llm_payment_followup / llm_search_followup: clear only if LLM is unavailable, otherwise pass to ReAct loop
+            if not (self.llm_config.configured and planner_allowed(self.llm_config.base_url)):
+                ctx.awaiting_slot = None
 
-        # 4. OpenAI-compatible ReAct agent (when explicitly configured with API key), guarded by Python security checks
-        if self.llm_config.configured and planner_allowed(self.llm_config.base_url) and not template_request:
+        # 4. Full ReAct agent for larger local Qwen models (>=7B / CHACHA_LLM_REACT=1) or external frontier models
+        if self.llm_config.prefers_react_loop and planner_allowed(self.llm_config.base_url) and not template_request:
             try:
                 react_resp = await run_claude_react_turn(
                     llm_config=self.llm_config,
@@ -704,7 +715,7 @@ class AgentOrchestrator:
             except Exception:
                 pass
 
-        # 5. Try local Ollama / llama-server (Qwen) tool selection; fallback to guarded deterministic NLU
+        # 5. Local Qwen tool selection + verified banking executors (zero-hallucination, fast)
         ollama_plan = await self._try_ollama_tool_plan(text, ctx)
         if template_request and (ollama_plan is None or ollama_plan[0] != "fill_document_templates"):
             trace.engine = "guarded-nlu-router"
@@ -725,9 +736,119 @@ class AgentOrchestrator:
             trace.engine = "guarded-nlu-router"
             resp = await self._route_deterministic(text, bank, ctx, trace, preferred_account)
 
+        # 6. Natural response synthesis via Qwen:
+        #    - Small local models (<7B): synthesize conversational/context follow-ups ("и что?", "подробнее", open questions)
+        #      while keeping structured financial arithmetic 100% distortion-free and fast (~0.5s).
+        #    - Larger models (>=7B) or explicit CHACHA_LLM_POLISH=1: also naturally rephrase analytical answers.
+        polish_intents = {"general_help"}
+        if self.llm_config.prefers_react_loop or os.getenv("CHACHA_LLM_POLISH", "").lower() in {"1", "true", "on"}:
+            polish_intents |= {"cashflow_forecast", "check_balance", "search_transactions", "ambiguous_payment_request", "list_counterparties"}
+        if (
+            self.llm_config.configured
+            and planner_allowed(self.llm_config.base_url)
+            and resp.trace.intent in polish_intents
+            and not template_request
+        ):
+            polished = await self._polish_reply_with_llm(text, ctx, resp)
+            if polished:
+                resp.reply = polished
+                if resp.trace.engine == "guarded-nlu-router":
+                    resp.trace.engine = f"openai-compatible ({self.llm_config.model})"
+
         ctx.last_trace = resp.trace
         ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
         return resp
+
+    async def _polish_reply_with_llm(
+        self,
+        user_text: str,
+        ctx: SessionContext,
+        resp: AgentChatResponse,
+    ) -> str | None:
+        """Let Qwen craft a natural, context-aware Russian reply grounded strictly in verified API facts."""
+        if resp.draft is not None:
+            return None
+        facts_block = "\n".join(f"- {f}" for f in resp.trace.facts) or "- Нет дополнительных API-фактов"
+        assumptions_block = "\n".join(f"- {a}" for a in resp.trace.assumptions) or "- Нет"
+        gaps_block = "\n".join(f"- {g}" for g in resp.trace.gaps) or "- Нет"
+
+        system_prompt = (
+            "Ты — ChaCha, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
+            "Сформулируй естественный, понятный и лаконичный ответ на русском языке именно на вопрос пользователя, "
+            "опираясь СТРОГО на проверенные факты из банковского API ниже.\n"
+            "Правила:\n"
+            "1. Отвечай прямо на вопрос пользователя: если просят «динамику кошелька» или «план расходов» — разбери структуру расходов и прогноз; "
+            "если это реплика в контексте («и что?», «подробнее») — оттолкнись от истории диалога.\n"
+            "2. Пиши живым человеческим языком без канцелярита («по этому сценарию», «ЭПД PAYDOCBY», «согласно АБС»).\n"
+            "3. НИКОГДА не придумывай новые суммы, даты, счета или контрагентов — бери числа только из блока ФАКТЫ и БАЗОВЫЙ ОТВЕТ.\n"
+            "4. Сохраняй точные ключевые суммы (в BYN) и номера документов (#...) из данных.\n"
+            "5. Если в данных есть допущения или пробелы (например, нет календаря налогов/аренды) — кратко и по-человечески упомяни это в конце.\n"
+            "6. Отвечай кратко (3–8 строк, можно использовать аккуратные пункты и **жирный** для главных цифр). Не пиши заголовок «Ответ:»."
+        )
+
+        # For conversational follow-ups ("и что?", "подробнее"), let Qwen answer naturally using dialog history without repeating the canned profile card
+        if resp.trace.intent == "general_help" and ctx.history:
+            system_prompt = (
+                "Ты — ChaCha, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
+                "Пользователь написал короткую реплику в продолжение диалога (например, «и что?», «подробнее», «что посоветуешь?»).\n"
+                "Ответь естественно, по-человечески и строго по контексту предыдущих сообщений (2–4 коротких предложения на русском).\n"
+                "НЕ выдумывай новые цифры, счета или платежи — опирайся только на то, что уже обсуждалось в диалоге, и предложи 1–2 конкретных полезных следующих шага."
+            )
+            messages = [{"role": "system", "content": system_prompt}]
+            for h in ctx.history[-4:]:
+                messages.append({"role": h.get("role", "user"), "content": (h.get("content") or "")[:600]})
+            messages.append({"role": "user", "content": user_text})
+        else:
+            messages = [{"role": "system", "content": system_prompt}]
+            for h in ctx.history[-4:]:
+                messages.append({"role": h.get("role", "user"), "content": (h.get("content") or "")[:450]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Запрос пользователя: {user_text}\n"
+                        f"Сценарий: {resp.trace.intent}\n\n"
+                        f"ПРОВЕРЕННЫЕ ФАКТЫ API:\n{facts_block}\n\n"
+                        f"ДОПУЩЕНИЯ:\n{assumptions_block}\n\n"
+                        f"ПРОБЕЛЫ ДАННЫХ:\n{gaps_block}\n\n"
+                        f"БАЗОВЫЙ ОТВЕТ (ориентир по точным цифрам):\n{resp.reply}"
+                    ),
+                }
+            )
+
+        try:
+            raw = await self.llm_config.chat_completion(messages, temperature=0.35, timeout=12.0)
+        except Exception:
+            return None
+
+        cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
+        cleaned = re.sub(r"^(?:ответ|chaCha|ассистент)\s*:\s*", "", cleaned, flags=re.I).strip()
+        if len(cleaned) < 18 or len(cleaned) > 1600:
+            return None
+        # Ensure Russian output (avoid accidental Chinese/English drift on tiny models)
+        ru_chars = len(re.findall(r"[а-яёА-ЯЁ]", cleaned))
+        if ru_chars < 12 or re.search(r"[\u4e00-\u9fff]", cleaned):
+            return None
+
+        # Numeric grounding guard: ensure key document IDs and major money amounts weren't lost or mangled
+        norm_cleaned = re.sub(r"[\s\u00a0]+", "", cleaned).replace(",", ".")
+        doc_ids = re.findall(r"#(\d{5,})", resp.reply)
+        for did in doc_ids:
+            if did not in norm_cleaned:
+                return None
+
+        if resp.trace.intent in {"cashflow_forecast", "check_balance", "search_transactions"}:
+            # Extract BYN integer parts (e.g. "44 780,00 BYN" -> "44780")
+            key_amounts = [
+                re.sub(r"[\s\u00a0]+", "", m.group(1))
+                for m in re.finditer(r"(\d[\d\s\u00a0]*)(?:[.,]\d{2})\s*BYN", resp.reply)
+            ]
+            # Require at least the primary figures (total/forecast or payment amount) to appear verbatim
+            for amt in key_amounts[:2]:
+                if amt != "0" and amt not in norm_cleaned:
+                    return None
+
+        return cleaned
 
     async def _dispatch_tool(
         self,
@@ -742,16 +863,28 @@ class AgentOrchestrator:
         if tool_name == "explain_previous_decision":
             return self._build_explanation_response(ctx, ctx.client_id)
         if tool_name == "check_balance_and_forecast":
-            forecast = bool(re.search(r"хватит|прогноз|до конца месяца|кассов\w*\s+разрыв", raw_text, re.I))
+            forecast = bool(
+                re.search(
+                    r"хватит|прогноз|до конца месяца|кассов\w*\s+разрыв|динамик\w*|кошел\w*|расход\w*\s+и\s+доход\w*|доход\w*\s+и\s+расход\w*|движен\w*\s+(?:средств|денег)|план\w*.*(?:расход|доход)|анализ\w*.*(?:расход|доход|кошел|счет)",
+                    raw_text,
+                    re.I,
+                )
+            )
             if forecast or re.search(r"баланс|остат|сколько\s+(денег|средств|доступно)", raw_text, re.I):
                 return await self._exec_forecast_or_balance(
-                    bank, ctx, trace, forecast=forecast, preferred_account=preferred_account
+                    bank, ctx, trace, forecast=forecast, preferred_account=preferred_account, user_query=raw_text
                 )
-        if tool_name == "list_client_counterparties":
+        if tool_name == "list_client_counterparties" and re.search(
+            r"контрагент|реквизит|унп|iban|ибан|поставщик|получател|кому\s+(?:я\s+)?могу", raw_text, re.I
+        ):
             return await self._exec_list_counterparties(bank, ctx, trace, query=str(tool_args.get("query", "")))
         if tool_name == "repeat_last_payment" and re.search(r"повтор|продублир|такой\s+же", raw_text, re.I):
             return await self._route_deterministic(raw_text, bank, ctx, trace, preferred_account)
-        if tool_name == "search_transactions":
+        if tool_name == "search_transactions" and re.search(
+            r"найд|последн|плат[её]ж|операци|транзакц|истори|документ|покаж|сколько\s+(?:я\s+)?(?:платил|тратил|переводил)",
+            raw_text,
+            re.I,
+        ):
             date_from, date_to = self._extract_dates(raw_text.lower())
             return await self._exec_search_transactions(
                 bank,
@@ -858,11 +991,18 @@ class AgentOrchestrator:
                 bank, ctx, trace, counterparty_hint=text, override_amount=ov_dec, preferred_account=preferred_account
             )
 
-        if re.search(r"(хватит\s+ли|до\s+конца\s+месяца|прогноз|кассов\w*\s+разрыв)", lower):
-            return await self._exec_forecast_or_balance(bank, ctx, trace, forecast=True, preferred_account=preferred_account)
+        if re.search(
+            r"(хватит\s+ли|до\s+конца\s+месяца|прогноз|кассов\w*\s+разрыв|динамик\w*|кошел\w*|расход\w*\s+и\s+доход\w*|доход\w*\s+и\s+расход\w*|движен\w*\s+(?:средств|денег)|план\w*.*(?:расход|доход)|анализ\w*.*(?:расход|доход|кошел|счет))",
+            lower,
+        ):
+            return await self._exec_forecast_or_balance(
+                bank, ctx, trace, forecast=True, preferred_account=preferred_account, user_query=text
+            )
 
         if re.search(r"\b(баланс|остат\w*\s+на\s+сч|сколько\s+денег|сколько\s+средств|счета)\b", lower):
-            return await self._exec_forecast_or_balance(bank, ctx, trace, forecast=False, preferred_account=preferred_account)
+            return await self._exec_forecast_or_balance(
+                bank, ctx, trace, forecast=False, preferred_account=preferred_account, user_query=text
+            )
 
         if PAYMENT_QUERY.search(text):
             return await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
@@ -893,12 +1033,9 @@ class AgentOrchestrator:
             sessionId=ctx.session_id,
             clientId=ctx.client_id,
             reply=(
-                f"Работаю с профилем **{cname}** (счетов: {acc_count}).\n\n"
-                "Могу выполнить через банковское API:\n"
-                "• Найти и разобрать операции по контрагенту (*«Найди последний платёж ООО Альфа»*)\n"
-                "• Подготовить повтор или новый черновик платежа с SMS-подтверждением (*«Повтори последний платёж ООО Бета»*)\n"
-                "• Рассчитать финансовый прогноз до конца месяца (*«Хватит ли денег до конца месяца?»*)\n"
-                "• Объяснить любой вывод (*«Почему ты так решил?»*)"
+                f"Сейчас открыт профиль **{cname}** (счетов: {acc_count}).\n\n"
+                "Подскажите, что именно сделать: посмотреть остатки и прогноз на месяц, найти платёж по контрагенту, "
+                "собрать черновик перевода или заполнить заявления?"
             ),
             planTitle=plan.title,
             plan=plan.to_plan_steps(),
@@ -1467,17 +1604,17 @@ class AgentOrchestrator:
         available_names = ", ".join(dict.fromkeys(p["name"] for p in cp_list if p.get("name")))
         missing_parts = []
         if not recipient:
-            hint = f" Доступные контрагенты: {available_names}." if available_names else ""
-            missing_parts.append(f"Кому перевести деньги? Укажите получателя, УНП или IBAN из справочника.{hint}")
-        elif not matched_cps:
             hint = f" В справочнике есть: {available_names}." if available_names else ""
-            missing_parts.append(f"Получатель «{recipient}» не найден в справочнике.{hint}")
+            missing_parts.append(f"Кому перевести? Укажите получателя, УНП или IBAN.{hint}")
+        elif not matched_cps:
+            hint = f" Из известных сейчас: {available_names}." if available_names else ""
+            missing_parts.append(f"Получатель «{recipient}» не найден в справочнике контрагентов.{hint}")
         elif len(matched_cps) > 1:
-            missing_parts.append(f"Есть несколько счетов/получателей «{recipient}». Укажите точный УНП или IBAN.")
+            missing_parts.append(f"Найдено несколько получателей «{recipient}» — уточните УНП или IBAN.")
         if amount_error:
             missing_parts.append(amount_error)
         elif amt_dec is None:
-            missing_parts.append("Какую сумму перевести? Например, 500 BYN.")
+            missing_parts.append("Какую сумму в BYN перевести (например, 500 BYN)?")
 
         if missing_parts:
             ctx.awaiting_slot = "payment_details"
@@ -1489,14 +1626,20 @@ class AgentOrchestrator:
                 "По банковским правилам агент не имеет права додумывать получателя или сумму перевода, "
                 f"поэтому запросил недостающие параметры ({', '.join(missing_parts)}) до вызова POST /documents."
             )
+            clarify_body = (
+                "Чтобы я собрал черновик, уточните, пожалуйста:\n"
+                + "\n".join(f"• {part}" for part in missing_parts)
+                if len(missing_parts) > 1
+                else f"Чтобы подготовить черновик, уточните: {missing_parts[0]}"
+            )
             return AgentChatResponse(
                 sessionId=ctx.session_id,
                 clientId=ctx.client_id,
-                reply="Черновик ещё не создан. " + " ".join(missing_parts),
+                reply=clarify_body,
                 planTitle=plan.title,
                 plan=plan.to_plan_steps(),
                 steps=plan.to_step_labels(),
-                footnote="Агент никогда не угадывает реквизиты и суммы финансовых операций.",
+                footnote="Черновик пока не создавался — я не угадываю реквизиты и суммы.",
                 trace=trace,
                 tag="Уточнение",
                 tagStyle="warning",
@@ -1665,7 +1808,8 @@ class AgentOrchestrator:
             sessionId=ctx.session_id,
             clientId=ctx.client_id,
             reply=(
-                f"Черновик платежа **#{doc_id}** подготовлен. Проверьте реквизиты ({cp_name}, {_fmt_money(amount_str)}) и подтвердите отправку одноразовым SMS-кодом:"
+                f"Подготовил черновик платежа **#{doc_id}** для **{cp_name}** на **{_fmt_money(amount_str)}**. "
+                "Проверьте реквизиты ниже и подтвердите отправку кодом из SMS:"
             ),
             planTitle=plan.title,
             plan=plan.to_plan_steps(),
@@ -1685,6 +1829,7 @@ class AgentOrchestrator:
         *,
         forecast: bool,
         preferred_account: str | None,
+        user_query: str = "",
     ) -> AgentChatResponse:
         trace.intent = "cashflow_forecast" if forecast else "check_balance"
         plan = PlanTracker(
@@ -1787,6 +1932,7 @@ class AgentOrchestrator:
         pending_ready_sum = decimal.Decimal("0.00")
         executed_sum = decimal.Decimal("0.00")
         executed_count = 0
+        party_totals: dict[str, tuple[decimal.Decimal, int]] = {}
 
         for d in docs if isinstance(docs, list) else []:
             at = _doc_attrs(d)
@@ -1795,6 +1941,11 @@ class AgentOrchestrator:
             if st_id in (17020, 17041):
                 executed_sum += amt
                 executed_count += 1
+                cp_label = at.get("COMMON_COLUMNS_CONTRAGENT") or "Прочие контрагенты"
+                prev_amt, prev_cnt = party_totals.get(cp_label, (decimal.Decimal("0.00"), 0))
+                party_totals[cp_label] = (prev_amt + amt, prev_cnt + 1)
+
+        top_parties = sorted(party_totals.items(), key=lambda kv: kv[1][0], reverse=True)
 
         pending_ready_sum = sum(
             (decimal.Decimal(_doc_attrs(doc).get("COMMON_COLUMNS_AMOUNT", "0") or "0") for doc in pending_docs),
@@ -1865,6 +2016,12 @@ class AgentOrchestrator:
         else:
             plan.warn("calc", f"Вероятен дефицит: {_fmt_money(abs(projected_left))}")
 
+        party_summary = "; ".join(
+            f"{name} — {_fmt_money(p_amt)} ({p_cnt} шт.)" for name, (p_amt, p_cnt) in top_parties[:4]
+        )
+        if party_summary:
+            trace.facts.append(f"Структура списаний за {period_start:%m.%Y}: {party_summary}.")
+
         trace.facts.extend(
             [
                 f"Суммарный баланс по {len(balances)} счетам: {total_balance:.2f} BYN.",
@@ -1881,7 +2038,7 @@ class AgentOrchestrator:
             ]
         )
         trace.gaps.append(
-            "В API банка нет внешнего платёжного календаря (аренда/налоги/зарплата вне проведённых ЭПД PAYDOCBY)."
+            "В API банка нет внешнего платёжного календаря (аренда/налоги/зарплата вне проведённых ЭПД PAYDOCBY) и прогноза будущих поступлений."
         )
         trace.decisionReason = (
             f"Сопоставлен фактический баланс ({total_balance:.2f} BYN) с ожидаемыми списаниями за {days_remaining} дн. "
@@ -1889,32 +2046,61 @@ class AgentOrchestrator:
             f"прогнозный остаток: {projected_left:.2f} BYN."
         )
 
-        verdict = (
-            f"**Да, по этому сценарию средств до конца месяца хватит** (прогноз остатка: **{_fmt_money(projected_left)}**)."
-            if enough
-            else f"**Внимание: вероятен кассовый разрыв** — до конца месяца не хватает **{_fmt_money(abs(projected_left))}**."
+        is_dynamics_query = bool(
+            re.search(r"динамик|кошел|план|расход|доход|анализ|движен", user_query, re.I)
         )
+        parties_block = (
+            "\n**Куда уходили деньги в " + f"{period_start:%m.%Y}:**\n"
+            + "\n".join(f"• {name}: **{_fmt_money(p_amt)}** ({p_cnt} оп.)" for name, (p_amt, p_cnt) in top_parties[:4])
+            + "\n"
+            if top_parties
+            else ""
+        )
+
+        if is_dynamics_query:
+            lead = (
+                f"По вашим счетам сейчас **{_fmt_money(total_balance)}** ({len(balances)} сч.). "
+                f"Если темп трат сохранится на уровне прошлого месяца, к концу месяца останется около **{_fmt_money(projected_left)}**."
+                if enough
+                else f"На счетах сейчас **{_fmt_money(total_balance)}**, но при прошлом темпе трат к концу месяца возможен дефицит **{_fmt_money(abs(projected_left))}**."
+            )
+            reply_text = (
+                f"{lead}\n{parties_block}\n"
+                f"**Оценка до конца месяца ({days_remaining} дн.):**\n"
+                f"• Списания за {period_start:%m.%Y} ({executed_count} оп.): {_fmt_money(executed_sum)}\n"
+                f"• Ожидаемые регулярные траты: **− {_fmt_money(projected_regular)}**\n"
+                f"• Черновики на подпись: **− {_fmt_money(pending_ready_sum)}**\n"
+                f"• Ориентировочный остаток: **{_fmt_money(projected_left)}**\n\n"
+                "Обратите внимание: в банковской истории видны только проведённые списания, без календаря будущих налогов, аренды, зарплат и новых поступлений."
+            )
+        else:
+            verdict = (
+                f"Да, денег до конца месяца должно хватить — к концу месяца ориентировочно останется **{_fmt_money(projected_left)}**."
+                if enough
+                else f"Похоже, до конца месяца может не хватить около **{_fmt_money(abs(projected_left))}** — есть риск кассового разрыва."
+            )
+            reply_text = (
+                f"{verdict}\n\n"
+                f"**Как я посчитал (на {today:%d.%m.%Y}, осталось {days_remaining} дн.):**\n"
+                f"• Сейчас на счетах ({len(balances)} сч.): **{_fmt_money(total_balance)}**\n"
+                f"• За {period_start:%m.%Y} списалось ({executed_count} оп.): {_fmt_money(executed_sum)}\n"
+                f"• Ожидаемые регулярные расходы: **− {_fmt_money(projected_regular)}**\n"
+                f"• Черновики на подпись: **− {_fmt_money(pending_ready_sum)}**\n"
+                f"• Прогноз остатка: **{_fmt_money(projected_left)}**"
+                + (f"\n{parties_block}" if parties_block else "\n")
+                + "\nРасчёт предполагает, что темп трат не изменится и черновики будут оплачены; календаря будущих налогов, аренды и зарплат в API банка нет."
+            )
 
         return AgentChatResponse(
             sessionId=ctx.session_id,
             clientId=ctx.client_id,
-            reply=(
-                f"{verdict}\n\n"
-                f"**Расчёт на {today:%d.%m.%Y} ({days_remaining} дн. до конца месяца):**\n"
-                f"• Доступный баланс ({len(balances)} сч.): **{_fmt_money(total_balance)}**\n"
-                f"• Списания за {period_start:%m.%Y} ({executed_count} док.): {_fmt_money(executed_sum)}\n"
-                f"• Прогноз регулярных списаний: **− {_fmt_money(projected_regular)}**\n"
-                f"• Документы на подпись: **− {_fmt_money(pending_ready_sum)}**\n"
-                f"• Итоговый прогноз: **{_fmt_money(projected_left)}**\n\n"
-                "Допущения: темп расходов сохранится, черновики будут оплачены. "
-                "Будущий календарь налогов, аренды и зарплат отсутствует."
-            ),
+            reply=reply_text,
             planTitle=plan.title,
             plan=plan.to_plan_steps(),
             steps=plan.to_step_labels(),
             footnote=(
-                "Факты: остатки и проведённые ЭПД из API банка. "
-                "Допущение: регулярные расходы повторят прошлый месяц, а внеплановых списаний вне СДБО не будет."
+                "Факты: остатки и проведённые операции из API банка. "
+                "Допущение: регулярные расходы повторят прошлый месяц без внеплановых списаний вне банка."
             ),
             trace=trace,
             tag="Прогноз · хватает" if enough else "Прогноз · разрыв",

@@ -1,8 +1,10 @@
 """OpenAI-compatible LLM configuration (.env loader + live runtime updates + health check)."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import pathlib
+import re
 import threading
 from urllib.parse import urlsplit
 from dotenv import dotenv_values
@@ -13,6 +15,20 @@ import httpx
 
 ENV_FILE_PATH = pathlib.Path(__file__).resolve().parent.parent / ".env"
 PLACEHOLDER_KEYS = {"", "paste_your_api_key_here", "ключ", "your_api_key", "none", "null"}
+
+
+def is_private_or_loopback_host(hostname: str | None) -> bool:
+    """Return True for loopback, RFC1918/private LAN IPs, and mDNS .local hosts (no external internet)."""
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_loopback or ip.is_private)
+    except ValueError:
+        return False
 
 
 def _parse_dotenv(path: pathlib.Path) -> dict[str, str]:
@@ -49,7 +65,31 @@ class LlmConfigStore:
     @property
     def is_local(self) -> bool:
         address = urlsplit(self.base_url)
-        return address.scheme in {"http", "https"} and address.hostname in {"localhost", "127.0.0.1", "::1"} and not address.username
+        return (
+            address.scheme in {"http", "https"}
+            and is_private_or_loopback_host(address.hostname)
+            and not address.username
+            and not address.password
+        )
+
+    @property
+    def prefers_react_loop(self) -> bool:
+        """Use full ReAct loop for frontier models or larger local Qwen models (>=7B), or when explicitly enabled."""
+        mode = os.getenv("CHACHA_LLM_REACT", "auto").strip().lower()
+        if mode in {"1", "true", "on", "yes"}:
+            return True
+        if mode in {"0", "false", "off", "no"}:
+            return False
+        if not self.is_local:
+            return self.has_valid_key
+        m = self.model.lower()
+        size_match = re.search(r"(?:^|[:\-_/])(\d+(?:\.\d+)?)b\b", m)
+        if size_match:
+            try:
+                return float(size_match.group(1)) >= 7.0
+            except ValueError:
+                return False
+        return False
 
     @property
     def configured(self) -> bool:

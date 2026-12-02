@@ -27,8 +27,9 @@ class WorkflowTests(unittest.TestCase):
     def start(self, gateway=None):
         with patch.object(SmsGateway, "from_env", return_value=gateway or SmsGateway()):
             self.app = create_app(self.store, self.audit)
-        # Isolate from local backend/.env API key during deterministic workflow tests
+        # Isolate from local backend/.env API key or local Qwen server during deterministic workflow tests
         self.app.state.orchestrator.llm_config.api_key = ""
+        self.app.state.orchestrator.llm_config.base_url = "https://disabled.invalid/v1"
         self.app.state.orchestrator.llm_config.chat_completion = AsyncMock(side_effect=RuntimeError("model not running in this unit test"))
         self.app.state.orchestrator._try_ollama_tool_plan = AsyncMock(return_value=None)
         return TestClient(self.app)
@@ -200,6 +201,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(greet["trace"]["intent"], "greeting")
             self.assertIn("ChaCha", greet["reply"])
 
+            for help_q in ("А что ты умеешь", "Какие у тебя есть функции через апи банка"):
+                _, h = self.workflow(client, help_q, session="help-q")
+                self.assertEqual(h["trace"]["intent"], "general_help", help_q)
+
+            _, dyn = self.workflow(client, "Сделай вывод полной динамики кошелька", session="dyn")
+            self.assertNotEqual(dyn["trace"]["intent"], "off_topic")
+
             _, offtopic = self.workflow(client, "Как приготовить вкусный борщ?", session="offtopic")
             self.assertEqual(offtopic["trace"]["intent"], "off_topic")
             self.assertIn("бизнес-банка", offtopic["reply"])
@@ -224,9 +232,23 @@ class WorkflowTests(unittest.TestCase):
 
     def test_demo_model_policy_uses_loopback_or_explicit_origin(self):
         from app.agent_orchestrator import planner_allowed
+        from app.llm_config import LlmConfigStore
         with patch.dict("os.environ", {"CHACHA_TRUSTED_MODEL_ORIGIN": "https://trusted.example:8443"}):
             self.assertTrue(planner_allowed("http://127.0.0.1:8081/v1"))
+            self.assertTrue(planner_allowed("http://192.168.1.50:8081/v1"))
+            self.assertTrue(planner_allowed("http://10.65.158.42:11434/v1"))
+            self.assertTrue(planner_allowed("http://workstation.local:8081/v1"))
             self.assertTrue(planner_allowed("https://trusted.example:8443/v1"))
             self.assertFalse(planner_allowed("https://public.example/v1"))
             self.assertFalse(planner_allowed("https://trusted.example:443/v1"))
             self.assertFalse(planner_allowed("http://localhost@public.example/v1"))
+
+        cfg = LlmConfigStore()
+        cfg.base_url = "http://192.168.1.50:8081/v1"
+        cfg.api_key = ""
+        cfg.model = "qwen3-8b"
+        self.assertTrue(cfg.is_local)
+        self.assertTrue(cfg.configured)
+        self.assertTrue(cfg.prefers_react_loop)
+        cfg.model = "qwen3-1.7b"
+        self.assertFalse(cfg.prefers_react_loop)

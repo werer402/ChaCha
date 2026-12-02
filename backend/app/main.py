@@ -10,6 +10,7 @@ from .audit import AuditLogger
 from .bank_router import create_bank_router, register_bank_exception_handler
 from .bank_store import BankStore
 from .speech import SpeechTranscriber
+from .sms import SmsGateway
 
 
 def create_app(store: BankStore | None = None, audit: AuditLogger | None = None) -> FastAPI:
@@ -32,7 +33,7 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
     speech = SpeechTranscriber()
 
     register_bank_exception_handler(app, audit_logger)
-    app.include_router(create_bank_router(bank_store, audit_logger))
+    app.include_router(create_bank_router(bank_store, audit_logger, SmsGateway.from_env()))
     app.include_router(
         create_agent_and_demo_router(app, bank_store, audit_logger, orchestrator, speech)
     )

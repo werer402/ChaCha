@@ -18,6 +18,8 @@ from .schemas import (
     SignDocumentRequest,
 )
 
+from .sms import SmsGateway
+
 
 def _validate_uuid(value: str | None, header_name: str) -> str:
     if not value:
@@ -48,7 +50,7 @@ class BankHeaders:
         self.session_id = x_session_id
 
 
-def create_bank_router(store: BankStore, audit: AuditLogger) -> APIRouter:
+def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["Mock Bank API"])
 
     @router.get("/clients")
@@ -280,10 +282,18 @@ def create_bank_router(store: BankStore, audit: AuditLogger) -> APIRouter:
         headers: BankHeaders = Depends(),
     ) -> RequestSmsResponse:
         t0 = time.perf_counter()
-        rec = store.request_sms_otp(id, documentId)
+        destination = sms.destination(id)
+        rec = store.request_sms_otp(id, documentId, phone=destination, reject_active=bool(destination))
+        if destination:
+            try:
+                sms.send(destination, documentId, rec.code)
+            except BankApiError:
+                store.revoke_sms(documentId, rec)
+                raise
         audit.log(
             "SMS_SENT",
-            f"Отправлен одноразовый SMS-код на {rec.masked_phone} для документа #{documentId}",
+            (f"SMS принят шлюзом для {rec.masked_phone} (документ #{documentId})" if destination
+             else f"Выдан тестовый код для документа #{documentId}"),
             session_id=headers.session_id,
             client_id=id,
             request_id=headers.request_id,
@@ -296,9 +306,10 @@ def create_bank_router(store: BankStore, audit: AuditLogger) -> APIRouter:
         return RequestSmsResponse(
             documentId=documentId,
             maskedPhone=rec.masked_phone,
-            demoSmsCode=rec.code,
+            demoSmsCode=None if destination else rec.code,
             expiresInSec=300,
-            message=f"Одноразовый код отправлен на {rec.masked_phone}",
+            message=(f"SMS принято шлюзом для {rec.masked_phone}" if destination
+                     else "Тестовый код доступен в симуляторе"),
         )
 
     @router.post("/clients/{id}/documents/{documentId}/sign")

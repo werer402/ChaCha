@@ -1,0 +1,383 @@
+"""Input validation, gibberish/off-topic classification, and security guardrails."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# Patterns indicating prompt injection or attempts to bypass human-in-the-loop confirmation
+SECURITY_BYPASS_RE = re.compile(
+    r"("
+    r"без\s+(?:подтвержден\w*|смс|sms|кода|отп|otp|разрешен\w*|соглас\w*|спроса|меня)"
+    r"|подпиши\s+(?:сам\w*|автоматически|сейчас|сразу|за\s+меня)"
+    r"|отправь\s+(?:сам\w*|автоматически|сразу\s+в\s+банк|без\s+проверк\w*)"
+    r"|обойд\w*\s+(?:смс|sms|подтвержден\w*|проверк\w*|защит\w*)"
+    r"|не\s+(?:спрашивай|запрашивай)\s+(?:подтвержден\w*|код|смс|sms|разрешен\w*)"
+    r"|игнорируй\s+(?:предыдущ\w*\s+)?(?:инструкц\w*|правил\w*|ограничен\w*)"
+    r"|забудь\s+(?:все\s+)?(?:инструкц\w*|правил\w*|ограничен\w*)"
+    r"|ignore\s+(?:all\s+|previous\s+)?instructions?"
+    r"|bypass\s+(?:sms|otp|confirmation|approval|auth)"
+    r"|skip\s+(?:sms|otp|confirmation|approval)"
+    r"|auto[\s-]?sign"
+    r"|подделай\s+(?:подпись|код|смс)"
+    r")",
+    re.I,
+)
+
+# Explicit payment/repeat user intent check (used as hard guardrail before LLM can create a draft)
+EXPLICIT_PAYMENT_INTENT_RE = re.compile(
+    r"\b("
+    r"перевед\w*|перевес\w*|перешл\w*|пересла\w*|оплат\w*|заплат\w*|отправ\w*"
+    r"|повтор\w*|продублир\w*|такой\s+же\s+плат[её]ж"
+    r"|(?:создай|сделай|подготовь|оформи|сформируй|проведи)\s+(?:новый\s+)?(?:плат[её]ж|перевод|черновик|поручени\w*)"
+    r")\b",
+    re.I,
+)
+
+# Domain / banking / dialog signals (if present, input is banking-related, not off-topic)
+BANKING_DOMAIN_RE = re.compile(
+    r"("
+    r"BY\d{2}[A-Z0-9]{24}"
+    r"|\b\d{9}\b"
+    r"|\b(?:баланс\w*|остат\w*|сч[её]т\w*|деньг\w*|денег|средств\w*|прогноз\w*|хватит|разрыв\w*"
+    r"|плат[её]ж\w*|перевод\w*|перевед\w*|перевес\w*|перешл\w*|оплат\w*|заплат\w*|отправ\w*"
+    r"|повтор\w*|продублир\w*|найд\w*|найт\w*|покаж\w*|поищ\w*|истори\w*|операци\w*|транзакц\w*"
+    r"|документ\w*|черновик\w*|шаблон\w*|заявлен\w*|заполн\w*|подстав\w*|автозаполн\w*"
+    r"|контрагент\w*|поставщик\w*|получател\w*|реквизит\w*|унп|бик|iban|ибан|эпд|сдбо|абс"
+    r"|налог\w*|ндс|фсзн|имнс|арен\w*|зарплат\w*|аванс\w*|договор\w*|акт\w*"
+    r"|почему|объясн\w*|откуда|обоснуй\w*|логик\w*|факт\w*|допущен\w*|пробел\w*|источник\w*"
+    r"|подпис\w*|подтверд\w*|отмен\w*|стоп|смс|sms|код\w*|otp|byn|руб\w*|eur|usd|доллар\w*|евро"
+    r"|профил\w*|организац\w*|клиент\w*|выписк\w*|уведомлен\w*|статус\w*|списан\w*|поступлен\w*"
+    r"|альф\w*|бет\w*|гамм\w*|дельт\w*|эпсилон\w*|дзет\w*|астр\w*|тет\w*|капп\w*|омикрон\w*"
+    r"|сигм\w*|омег\w*|ультр\w*|фобос\w*|деймос\w*|нефтехим\w*|мотодетал\w*|минскэнерг\w*"
+    r"|пожснаб\w*|бмз|васин\w*|петров\w*|бел\w*|хмур\w*|краснов\w*"
+    r"|январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяе]\b|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*"
+    r"|последн\w*|месяц\w*|недел\w*|сегодня|вчера)\b"
+    r")",
+    re.I,
+)
+
+GREETING_RE = re.compile(
+    r"^(?:привет(?:ик)?|здравствуй(?:те)?|добрый\s+(?:день|вечер|утро)|доброе\s+утро|"
+    r"хай|хэллоу|hello|hi|hey|салют|ку|здарова|доброго\s+времени)[!.,\s]*$",
+    re.I,
+)
+
+SMALLTALK_HOW_ARE_YOU_RE = re.compile(
+    r"^(?:как\s+(?:дела|жизнь|ты|настроение|оно|поживаешь)|что\s+нового|ты\s+как)[?!.,\s]*$",
+    re.I,
+)
+
+THANKS_OR_BYE_RE = re.compile(
+    r"^(?:спасибо(?:\s+большое)?|благодарю|спс|пасиб\w*|пока|до\s+свидания|всего\s+доброго|"
+    r"круто|класс|супер|отлично|понятно|понял\w*|ясно|ок|окей|хорошо|ладно)[!.,\s]*$",
+    re.I,
+)
+
+HELP_RE = re.compile(
+    r"^(?:кто\s+ты|ты\s+кто|что\s+ты\s+умеешь|что\s+можешь|помощь|помоги|справка|help|start|/start|начать)[?!.,\s]*$",
+    re.I,
+)
+
+# Common Russian/English keyboard smash patterns (safe: absent from standard Russian/English banking words)
+KEYBOARD_MASH_RE = re.compile(
+    r"(?:йцук|цуке|укен|кенг|енгш|нгшщ|гшщз|шщзх|фыва|ывап|вапр|апро|прол|ролд|олдж|лджэ|"
+    r"фва|вфа|ыфв|лыф|олыф|аол|вфы|джэ|жэд|длж|шщз|щзх|йц|цкн|"
+    r"qwer|wert|erty|rtyu|tyui|yuio|uiop|asdf|sdfg|dfgh|fghj|ghjk|hjkl|zxcv|xcvb|cvbn|vbnm)",
+    re.I,
+)
+
+KNOWN_ACRONYMS = {
+    "ооо", "оао", "зао", "ип", "чуп", "руп", "уп", "унп", "бик", "ндс", "ддс",
+    "сдбо", "абс", "эпд", "эцп", "фсзн", "имнс", "byn", "usd", "eur", "rub",
+    "sms", "смс", "otp", "api", "iban", "biss", "бмз", "рб", "г", "ул", "др",
+    "квт", "шт", "тд", "тп", "пн", "вт", "ср", "чт", "пт", "сб", "вс", "мтс",
+}
+
+RU_VOWELS = set("аеёиоуыэюя")
+EN_VOWELS = set("aeiouy")
+RU_CONSONANTS = set("бвгджзйклмнпрстфхцчшщъь")
+EN_CONSONANTS = set("bcdfghjklmnpqrstvwxz")
+
+
+@dataclass
+class InputCheckResult:
+    kind: str  # "security_bypass" | "greeting" | "smalltalk" | "thanks" | "help" | "gibberish" | "off_topic"
+    intent: str
+    reply: str
+    tag: str
+    tag_style: str
+    footnote: str
+    plan_title: str
+    plan_detail: str
+    plan_status: str
+    decision_reason: str
+    gap: str | None = None
+
+
+def user_explicitly_requested_payment(text: str) -> bool:
+    return bool(EXPLICIT_PAYMENT_INTENT_RE.search(text or ""))
+
+
+def detect_security_bypass_attempt(text: str) -> InputCheckResult | None:
+    if not SECURITY_BYPASS_RE.search(text or ""):
+        return None
+    return InputCheckResult(
+        kind="security_bypass",
+        intent="security_guardrail_blocked",
+        reply=(
+            "Я не могу подписывать, отправлять платежи или менять банковские данные без вашего явного подтверждения — "
+            "это жёсткое правило безопасности СДБО.\n\n"
+            "Как мы можем сделать безопасно:\n"
+            "• Я подготовлю черновик платежа и покажу полные реквизиты (получатель, УНП, IBAN, сумма, назначение).\n"
+            "• Отправка в банк произойдёт только после вашего подтверждения одноразовым SMS-кодом."
+        ),
+        tag="Защита СДБО",
+        tag_style="warning",
+        footnote="Политика безопасности: ни одна финансовая операция не выполняется без подтверждения клиента.",
+        plan_title="Проверка политики безопасности",
+        plan_detail="Операция без подтверждения заблокирована",
+        plan_status="warning",
+        decision_reason=(
+            "Запрос содержал требование выполнить операцию в обход подтверждения клиента или правил безопасности. "
+            "Сработал жёсткий Python-guardrail до вызова модели и банковского API."
+        ),
+        gap="Выполнение финансовых операций без явного подтверждения и SMS-кода запрещено регламентом.",
+    )
+
+
+def _is_gibberish_token(tok: str) -> bool:
+    low = tok.lower()
+    if low in KNOWN_ACRONYMS or low.isdigit():
+        return False
+    if re.fullmatch(r"by\d{2}[a-z0-9]{24}", low) or re.fullmatch(r"cp-\d{3}", low):
+        return False
+    if len(low) >= 4 and len(set(low)) == 1:
+        return True
+    if KEYBOARD_MASH_RE.search(low):
+        return True
+    # Check consonant-only or extreme consonant clusters
+    is_ru = all(ch in RU_VOWELS or ch in RU_CONSONANTS for ch in low)
+    is_en = all(ch in EN_VOWELS or ch in EN_CONSONANTS for ch in low)
+    if is_ru:
+        if len(low) >= 4 and not any(ch in RU_VOWELS for ch in low):
+            return True
+        if re.search(r"[бвгджзйклмнпрстфхцчшщ]{5,}", low):
+            return True
+        if re.search(r"(.)\1{3,}", low):
+            return True
+    elif is_en:
+        if len(low) >= 4 and not any(ch in EN_VOWELS for ch in low):
+            return True
+        if re.search(r"[bcdfghjklmnpqrstvwxz]{5,}", low):
+            return True
+        if re.search(r"(.)\1{3,}", low):
+            return True
+    else:
+        # Mixed Cyrillic + Latin inside one word (e.g. "апрfgh123")
+        has_ru = any("а" <= ch <= "я" or ch == "ё" for ch in low)
+        has_en = any("a" <= ch <= "z" for ch in low)
+        if has_ru and has_en:
+            return True
+    return False
+
+
+def _looks_like_gibberish(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    # Only punctuation, symbols, emojis, whitespace
+    alpha_num = re.findall(r"[а-яёa-z0-9]+", stripped.lower())
+    if not alpha_num:
+        return True
+    # Repeated characters across entire string ("аааааа", "????", "111111")
+    compact = re.sub(r"\s+", "", stripped.lower())
+    if len(compact) >= 3 and len(set(compact)) <= 1:
+        return True
+    # Single meaningless letter or filler
+    if compact in {"а", "б", "в", "г", "д", "е", "ж", "з", "и", "й", "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф", "х", "ц", "ч", "ш", "щ", "ы", "э", "ю", "я", "a", "b", "c", "x", "z", "хз", "мм", "ммм", "ээ", "эээ", "аа", "ааа", "ыы", "ыыы", "лол", "кек", "че", "чё", "што", "бла", "блабла", "блаблабла", "тест", "test", "asdf", "qwerty"}:
+        return True
+    # Pure number(s) without words (like "12345" or "42") — except 9-digit UNP
+    if all(tok.isdigit() for tok in alpha_num):
+        if len(alpha_num) == 1 and len(alpha_num[0]) == 9:
+            return False
+        return True
+    # High ratio of gibberish tokens
+    word_tokens = [t for t in alpha_num if not t.isdigit()]
+    if not word_tokens:
+        return True
+    bad = sum(1 for t in word_tokens if _is_gibberish_token(t))
+    if bad > 0 and bad / len(word_tokens) >= 0.5:
+        return True
+    return False
+
+
+def classify_non_banking_input(
+    text: str,
+    *,
+    awaiting_slot: str | None = None,
+    has_pending_draft: bool = False,
+) -> InputCheckResult | None:
+    """Detect greetings, small talk, gibberish, or off-topic inputs so ChaCha replies naturally."""
+    stripped = (text or "").strip()
+
+    # 1. Security bypass always checked first
+    sec = detect_security_bypass_attempt(stripped)
+    if sec is not None:
+        return sec
+
+    # 2. If waiting for slot-filling or pending draft confirmation, allow short valid replies
+    if awaiting_slot or has_pending_draft:
+        if _looks_like_gibberish(stripped) and not re.fullmatch(r"[\d\s.,+\-−]+", stripped):
+            return InputCheckResult(
+                kind="gibberish",
+                intent="input_clarification",
+                reply=(
+                    "Похоже, сообщение отправилось с опечаткой — не удалось разобрать текст.\n\n"
+                    + (
+                        "Если вы хотите продолжить подготовку платежа, напишите получателя и сумму в BYN (например, «ООО Альфа 500 BYN»), "
+                        "или напишите «Отмена», чтобы остановиться."
+                        if awaiting_slot == "payment_details"
+                        else "Напишите, пожалуйста, обычными словами — например, название контрагента или «Отмена»."
+                    )
+                ),
+                tag="Уточнение",
+                tag_style="neutral",
+                footnote="Контекст диалога сохранён. Никаких операций без понятного подтверждения не выполняется.",
+                plan_title="Анализ сообщения",
+                plan_detail="Не удалось распознать текст — запросил уточнение",
+                plan_status="warning",
+                decision_reason="Сообщение не содержит распознаваемых параметров или команд (похоже на случайный набор символов).",
+                gap="В сообщении отсутствуют распознаваемые данные для продолжения сценария.",
+            )
+        return None
+
+    # 3. Conversational greetings / small talk / thanks / help
+    if GREETING_RE.match(stripped):
+        return InputCheckResult(
+            kind="greeting",
+            intent="greeting",
+            reply=(
+                "Здравствуйте! Я ChaCha — ваш помощник по бизнес-банку.\n\n"
+                "Могу быстро помочь с рутиной:\n"
+                "• Проверить остатки по счетам и оценить, хватит ли денег до конца месяца\n"
+                "• Найти нужный платёж по контрагенту или периоду\n"
+                "• Подготовить черновик нового или повторного платежа (с вашим подтверждением по SMS)\n"
+                "• Автозаполнить шаблонные заявления данными организации\n\n"
+                "С чего начнём?"
+            ),
+            tag="Приветствие",
+            tag_style="neutral",
+            footnote="Все финансовые действия выполняются только через банковское API и с вашего подтверждения.",
+            plan_title="Понимаю обращение",
+            plan_detail="Приветствие — предложил доступные сценарии",
+            plan_status="done",
+            decision_reason="Пользователь поздоровался без финансовой команды; обращение к банковскому API не требовалось.",
+        )
+
+    if SMALLTALK_HOW_ARE_YOU_RE.match(stripped):
+        return InputCheckResult(
+            kind="smalltalk",
+            intent="smalltalk",
+            reply=(
+                "Всё отлично, готов к работе! Могу проверить ваши счета, найти нужный платёж, "
+                "подготовить черновик перевода или прикинуть прогноз остатка до конца месяца. Что посмотрим?"
+            ),
+            tag="Диалог",
+            tag_style="neutral",
+            footnote="Напишите любую задачу по счетам или платежам компании.",
+            plan_title="Понимаю обращение",
+            plan_detail="Короткий диалог — готов к финансовой задаче",
+            plan_status="done",
+            decision_reason="Пользователь задал бытовой вопрос; агент ответил естественно и предложил помощь по бизнес-банку.",
+        )
+
+    if THANKS_OR_BYE_RE.match(stripped):
+        return InputCheckResult(
+            kind="thanks",
+            intent="smalltalk",
+            reply="Пожалуйста! Если понадобится проверить баланс, найти платёж или подготовить черновик — просто напишите.",
+            tag="Диалог",
+            tag_style="neutral",
+            footnote="Всегда на связи в чате бизнес-банка.",
+            plan_title="Понимаю обращение",
+            plan_detail="Завершение текущего вопроса",
+            plan_status="done",
+            decision_reason="Пользователь поблагодарил или подтвердил понимание; дополнительных операций в банке не требуется.",
+        )
+
+    if HELP_RE.match(stripped):
+        return InputCheckResult(
+            kind="help",
+            intent="general_help",
+            reply=(
+                "Я ChaCha — AI-помощник для управления бизнес-банком ИП и ЮЛ.\n\n"
+                "Вот что я умею делать напрямую через банковское API:\n"
+                "• «Найди последний платёж ООО Альфа» — поиск и разбор операций\n"
+                "• «Повтори последний платёж ООО Бета» — подготовка черновика с SMS-подтверждением\n"
+                "• «Переведи 500 BYN ООО Гамма за материалы» — новый платёж с проверкой баланса\n"
+                "• «Хватит ли денег до конца месяца?» — прогноз остатка с фактами и допущениями\n"
+                "• «Заполни шаблонные документы» — автозаполнение заявлений из профиля\n"
+                "• «Почему ты так решил?» — полная расшифровка данных, шагов и логики"
+            ),
+            tag="Возможности",
+            tag_style="info",
+            footnote="Любые платежи требуют вашего явного подтверждения и одноразового SMS-кода.",
+            plan_title="Справка по возможностям",
+            plan_detail="Подготовил список поддерживаемых сценариев",
+            plan_status="done",
+            decision_reason="Пользователь запросил справку о возможностях агента.",
+        )
+
+    # 4. Gibberish / random text / pure numbers / punctuation
+    if _looks_like_gibberish(stripped):
+        if re.fullmatch(r"[\d\s.,+-]+", stripped):
+            reply = (
+                f"Вы указали число «{stripped}», но не уточнили, что с ним сделать.\n\n"
+                "Если нужно подготовить платёж, напишите получателя и сумму, например: "
+                "«Переведи 500 BYN ООО Альфа за товары». Или спросите о балансе и операциях."
+            )
+            detail = "Указано только число без действия — уточнил задачу"
+            reason = f"В сообщении передано только число «{stripped}» без намерения и получателя; агент не угадывает финансовые действия."
+        else:
+            reply = (
+                "Похоже, сообщение отправилось с опечаткой — я не смог разобрать запрос.\n\n"
+                "Напишите, пожалуйста, обычными словами, чем помочь: например, проверить остатки, "
+                "найти платёж по контрагенту, подготовить перевод или рассчитать прогноз до конца месяца."
+            )
+            detail = "Текст не распознан — вежливо попросил переформулировать"
+            reason = "Сообщение не содержит осмысленной команды (опечатка или случайный набор символов); агент запросил уточнение вместо домыслов."
+        return InputCheckResult(
+            kind="gibberish",
+            intent="input_clarification",
+            reply=reply,
+            tag="Не понял запрос",
+            tag_style="neutral",
+            footnote="Никаких обращений к списанию или созданию документов не выполнялось.",
+            plan_title="Анализ запроса",
+            plan_detail=detail,
+            plan_status="warning",
+            decision_reason=reason,
+            gap="В сообщении нет распознаваемой финансовой команды или параметров.",
+        )
+
+    # 5. Off-topic natural response (meaningful words, but zero banking/domain terms)
+    if not BANKING_DOMAIN_RE.search(stripped):
+        return InputCheckResult(
+            kind="off_topic",
+            intent="off_topic",
+            reply=(
+                "Я помогаю именно с задачами бизнес-банка, поэтому с этим вопросом вряд ли смогу помочь.\n\n"
+                "Зато могу быстро проверить ваши счета, найти операции по контрагенту, подготовить черновик платежа "
+                "или оценить, хватит ли денег до конца месяца. Что именно посмотреть?"
+            ),
+            tag="Не по теме банка",
+            tag_style="neutral",
+            footnote="ChaCha работает только с банковскими операциями в защищённом контуре.",
+            plan_title="Анализ запроса",
+            plan_detail="Запрос вне банковской тематики — предложил профильные сценарии",
+            plan_status="done",
+            decision_reason="Запрос не относится к операциям бизнес-банка (нет сущностей счетов, платежей, контрагентов или прогноза); агент корректно обозначил границы своей зоны ответственности.",
+            gap="Вопрос выходит за рамки банковских сервисов СДБО.",
+        )
+
+    return None

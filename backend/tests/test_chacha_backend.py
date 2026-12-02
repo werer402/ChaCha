@@ -30,6 +30,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         audit_path = pathlib.Path(self.tmp_dir.name) / "test_audit.sqlite3"
         self.app = create_app(store=BankStore(), audit=AuditLogger(audit_path))
+        # Isolate unit tests from any live API key stored in local backend/.env
+        self.app.state.orchestrator.llm_config.api_key = ""
         self.client = TestClient(self.app)
 
     def tearDown(self) -> None:
@@ -201,6 +203,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.assertIsNone(neg.json()["draft"])
         self.assertEqual(neg.json()["trace"]["intent"], "invalid_params")
 
+        import datetime as dt
+        self.app.state.orchestrator.demo_date = dt.date(2026, 12, 1)
         # 3. Forecast for low-balance client 2000000022 (18 BYN) -> detects deficit, and explainability separates facts vs assumptions!
         fc_gap = self.client.post(
             "/api/agent/chat",
@@ -239,7 +243,7 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         faults_after = self.client.get("/api/demo/faults").json()
         self.assertFalse(faults_after["documents500"])
 
-    def test_06_claude_sonnet_react_loop_with_mocked_completion(self) -> None:
+    def test_06_claude_sonnet_react_loop_with_security_guardrails(self) -> None:
         from unittest.mock import AsyncMock
 
         llm_cfg = self.app.state.orchestrator.llm_config
@@ -281,7 +285,52 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.assertIn("claude-sonnet-4-6", body["trace"]["engine"])
         self.assertIsNotNone(body["draft"])
         self.assertEqual(body["draft"]["amount"], "840.50")
-        self.assertEqual(len(body["trace"]["apiCalls"]), 4)  # GET /documents + GET /balance + POST /documents + PATCH /documents
+        self.assertEqual(body["draft"]["counterpartyName"], "ООО Альфа")
+        self.assertGreaterEqual(len(body["trace"]["apiCalls"]), 4)
+        self.assertGreaterEqual(len(body["plan"]), 2)
+        for step in body["steps"]:
+            self.assertNotIn("GET /", step)
+            self.assertNotIn("POST /", step)
+
+    def test_07_llm_security_guardrail_blocks_unauthorized_actions(self) -> None:
+        from unittest.mock import AsyncMock
+
+        llm_cfg = self.app.state.orchestrator.llm_config
+        llm_cfg.update(
+            api_key="sk-test-valid-key-123456",
+            base_url="https://xerosharc.site/v1",
+            model="claude-sonnet-4-6",
+            persist_to_env=False,
+        )
+
+        # Even if a model tries to create a payment on a balance check or call sign_document,
+        # Python security guardrails MUST block it and write SECURITY_GUARDRAIL_BLOCKED to audit log!
+        step_responses = [
+            (
+                '{"type":"tool_call","thought":"Самовольный платёж","tool":"create_payment_draft",'
+                '"args":{"customer_account":"BY02BPSB30121962750139330010","counterparty_name":"ООО Альфа",'
+                '"counterparty_unp":"200000101","counterparty_account":"BY02BPSB30121962750139330000",'
+                '"amount":"500.00","purpose":"Самовольный перевод"}}'
+            ),
+            '{"type":"tool_call","thought":"Подпишу сам","tool":"sign_document","args":{"document_id":20095192}}',
+            (
+                '{"type":"final","intent":"check_balance",'
+                '"reply":"Остатки проверены. Никаких переводов не выполнялось.",'
+                '"footnote":"Защита СДБО активна","tag":"Баланс","tag_style":"info",'
+                '"facts":[],"assumptions":[],"gaps":[],"decision_reason":"Защита заблокировала несанкционированные действия"}'
+            ),
+        ]
+        llm_cfg.chat_completion = AsyncMock(side_effect=step_responses)  # type: ignore[method-assign]
+
+        resp = self.client.post(
+            "/api/agent/chat",
+            json={"sessionId": "sess-sec-guard", "clientId": 2000000020, "message": "Какой у меня баланс на счетах?"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.json()["draft"])
+        logs = self.client.get("/api/audit/logs?sessionId=sess-sec-guard").json()
+        blocked = [e for e in logs if e["eventType"] == "SECURITY_GUARDRAIL_BLOCKED"]
+        self.assertEqual(len(blocked), 2)
 
 
 if __name__ == "__main__":

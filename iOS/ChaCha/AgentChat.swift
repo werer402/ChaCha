@@ -38,6 +38,7 @@ struct ChatPaymentDraft: Codable {
     var status: ChatDraftStatus = .waiting
     var maskedPhone: String = "+375 (33) ***-41-52"
     var localDemoOtp: String? = nil
+    var usesServer: Bool? = nil
     var errorMessage: String? = nil
 }
 
@@ -48,8 +49,13 @@ struct ChatMessage: Identifiable, Codable {
     var role: Role
     var text: String
     var date = Date()
+    var planTitle: String? = nil
+    var plan: [RemotePlanStep] = []
     var steps: [String] = []
     var draft: ChatPaymentDraft? = nil
+    var templates: [RemoteTemplateDraft]? = nil
+    var repeatPrompt: String? = nil
+    var trace: RemoteExecutionTrace? = nil
     var footnote: String? = nil
     var showOpenHome = false
 }
@@ -200,13 +206,26 @@ struct SmsBannerNotification: Identifiable, Equatable {
 
 // MARK: - Agent Chat Store (Backend + Full Local Guarded Fallback)
 
+enum AgentRunSheet: Identifiable {
+    case payment(UUID), documents(UUID)
+
+    var id: UUID {
+        switch self {
+        case .payment(let id), .documents(let id): id
+        }
+    }
+}
+
 @Observable final class AgentChatStore {
     private let defaults: UserDefaults
-    private let storageKey = "ChaCha.iOS.agentChats.v2"
+    private let storageKey = "ChaCha.iOS.agentChats.v3"
 
     var threads: [ChatThread] = []
     var activeThreadID: UUID? = nil
     var isSending = false
+    var livePlanTitle: String = "Составляю план задачи…"
+    var livePlanSteps: [RemotePlanStep] = []
+    var presentedRun: AgentRunSheet?
     var activeSmsBanner: SmsBannerNotification? = nil
     private var lastLocalExplanation: [Int: String] = [:]
     private var pendingSlotMode: [UUID: String] = [:]
@@ -266,7 +285,13 @@ struct SmsBannerNotification: Identifiable, Equatable {
         persist()
 
         isSending = true
-        defer { isSending = false }
+        livePlanTitle = "Составляю план задачи…"
+        livePlanSteps = [RemotePlanStep(id: "init", title: "Анализирую запрос и подбираю шаги", status: "running")]
+        defer {
+            isSending = false
+            livePlanTitle = "Составляю план задачи…"
+            livePlanSteps = []
+        }
 
         // Try live FastAPI backend first
         do {
@@ -274,7 +299,24 @@ struct SmsBannerNotification: Identifiable, Equatable {
                 sessionId: sessionUUID.uuidString,
                 clientId: cid,
                 message: text,
-                preferredAccount: bank.activeAccount?.id
+                preferredAccount: bank.activeAccount?.id,
+                onPlan: { [weak self] title, steps in
+                    guard let self, self.activeThreadID == sessionUUID else { return }
+                    self.livePlanTitle = title
+                    self.livePlanSteps = steps
+                },
+                onStep: { [weak self] step in
+                    guard let self, self.activeThreadID == sessionUUID else { return }
+                    if let idx = self.livePlanSteps.firstIndex(where: { $0.id == step.id }) {
+                        self.livePlanSteps[idx] = step
+                    } else {
+                        if self.livePlanSteps.count == 1 && self.livePlanSteps[0].id == "init" {
+                            self.livePlanSteps = [step]
+                        } else {
+                            self.livePlanSteps.append(step)
+                        }
+                    }
+                }
             )
             bank.isBackendConnected = true
             let draftModel: ChatPaymentDraft? = remote.draft.map { d in
@@ -295,20 +337,38 @@ struct SmsBannerNotification: Identifiable, Equatable {
                     backendDocumentId: d.documentId,
                     counterpartyUnp: d.counterpartyUnp,
                     counterpartyBic: d.counterpartyBic,
-                    status: .waiting
+                    status: d.status == "sms_sent" ? .smsSent : .waiting,
+                    usesServer: true
                 )
             }
             let style = ChatTagStyle(rawValue: remote.tagStyle) ?? .neutral
             if let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
-                threads[curIdx].messages.append(
-                    ChatMessage(
-                        role: .agent,
-                        text: cleanMarkdown(remote.reply),
-                        steps: remote.steps,
-                        draft: draftModel,
-                        footnote: remote.footnote
-                    )
+                let message = ChatMessage(
+                    role: .agent,
+                    text: cleanMarkdown(remote.reply),
+                    planTitle: remote.planTitle,
+                    plan: remote.plan ?? [],
+                    steps: remote.steps,
+                    draft: draftModel,
+                    templates: remote.templateDrafts,
+                    repeatPrompt: remote.repeatPrompt,
+                    trace: remote.trace,
+                    footnote: remote.footnote
                 )
+                if let draftModel, let previous = threads[curIdx].messages.firstIndex(where: { $0.draft?.backendDocumentId == draftModel.backendDocumentId }) {
+                    if draftModel.status == .waiting {
+                        threads[curIdx].messages[previous].draft = draftModel
+                    }
+                    if activeThreadID == sessionUUID {
+                        presentedRun = .payment(threads[curIdx].messages[previous].id)
+                    }
+                } else {
+                    threads[curIdx].messages.append(message)
+                    if activeThreadID == sessionUUID {
+                        if draftModel != nil { presentedRun = .payment(message.id) }
+                        if !(message.templates ?? []).isEmpty { presentedRun = .documents(message.id) }
+                    }
+                }
                 threads[curIdx].tag = remote.tag
                 threads[curIdx].tagStyle = style
                 threads[curIdx].updatedAt = .now
@@ -322,8 +382,42 @@ struct SmsBannerNotification: Identifiable, Equatable {
             bank.isBackendConnected = false
         }
 
+        // Local security bypass & natural gibberish/off-topic check before touching direct LLM or local router
+        let hasActiveDraft = threads.first(where: { $0.id == sessionUUID })?.messages.contains(where: {
+            if let d = $0.draft { return [.waiting, .smsSent].contains(d.status) }
+            return false
+        }) ?? false
+        if let localCheck = checkLocalInputValidation(text: text, hasPendingSlot: pendingSlotMode[sessionUUID] != nil, hasActiveDraft: hasActiveDraft, cid: cid, sessStr: sessionUUID.uuidString, bank: bank),
+           let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            let (replyMsg, tag, style) = localCheck
+            threads[curIdx].messages.append(replyMsg)
+            threads[curIdx].tag = tag
+            threads[curIdx].tagStyle = style
+            threads[curIdx].updatedAt = .now
+            promoteThread(at: curIdx)
+            persist()
+            return
+        }
+
+        let lower = text.lowercased()
+        if lower.range(of: "(перевед|перевес|оплат|заплат|подготовь.*плат|сделай.*плат|повтори.*плат|заполн|подстав.*шаблон)", options: .regularExpression) != nil,
+           !lower.contains("налог"),
+           let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            threads[curIdx].messages.append(
+                ChatMessage(
+                    role: .agent,
+                    text: "Сервер сценариев сейчас недоступен. Проверьте адрес сервера в «Пульте жюри» и состояние платежа или документов перед повтором.",
+                    planTitle: "Проверка подключения к серверу",
+                    plan: [RemotePlanStep(id: "net", title: "Подключение к серверу банка", detail: "Сервер недоступен — операция остановлена", status: "warning")],
+                    footnote: "В офлайн-режиме финансовые операции не отправляются без подключения к контуру."
+                )
+            )
+            persist()
+            return
+        }
+
         // Priority 2: Direct iPhone -> xerosharc.site/v1 (claude-sonnet-4-6) ReAct Agent when API key is configured!
-        if bank.api.hasDirectLlmKey,
+        if !lower.contains("налог"), bank.api.hasDirectLlmKey,
            let directTuple = await directClaudeReactTurn(text: text, sessionId: sessionUUID, bank: bank),
            let curIdx = threads.firstIndex(where: { $0.id == sessionUUID }) {
             let (replyMsg, tag, style) = directTuple
@@ -354,7 +448,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
               var draft = threads[tIdx].messages[mIdx].draft else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
+        let cid = threads[tIdx].clientId
 
         if bank.faults.global500 || bank.faults.sign500 {
             draft.errorMessage = "Шлюз SMS / АБС временно вернул ошибку 500 (включена симуляция сбоя)."
@@ -364,21 +458,24 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return
         }
 
-        if let remoteSms = try? await bank.api.requestSms(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId) {
-            draft.status = .smsSent
-            draft.maskedPhone = remoteSms.maskedPhone
-            draft.localDemoOtp = remoteSms.demoSmsCode
-            draft.errorMessage = nil
+        if draft.usesServer == true {
+            do {
+                let remoteSms = try await bank.api.requestSms(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
+                draft.status = .smsSent
+                draft.maskedPhone = remoteSms.maskedPhone
+                draft.localDemoOtp = remoteSms.demoSmsCode
+                draft.errorMessage = nil
+                if let demoCode = remoteSms.demoSmsCode {
+                    activeSmsBanner = SmsBannerNotification(
+                        messageId: messageID, documentId: draft.backendDocumentId,
+                        counterparty: draft.entry.party, amountText: money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"),
+                        maskedPhone: remoteSms.maskedPhone, code: demoCode
+                    )
+                }
+            } catch {
+                draft.errorMessage = error.localizedDescription
+            }
             threads[tIdx].messages[mIdx].draft = draft
-            activeSmsBanner = SmsBannerNotification(
-                messageId: messageID,
-                documentId: draft.backendDocumentId,
-                counterparty: draft.entry.party,
-                amountText: money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"),
-                maskedPhone: remoteSms.maskedPhone,
-                code: remoteSms.demoSmsCode
-            )
-            await bank.refreshActiveClientFromBackend()
             persist()
             return
         }
@@ -418,9 +515,9 @@ struct SmsBannerNotification: Identifiable, Equatable {
 
         let trimmed = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
+        let cid = threads[tIdx].clientId
 
-        if bank.isBackendConnected {
+        if draft.usesServer == true {
             do {
                 let confirmed = try await bank.api.confirmSms(
                     sessionId: sessionStr,
@@ -429,16 +526,20 @@ struct SmsBannerNotification: Identifiable, Equatable {
                     smsCode: trimmed
                 )
                 draft.status = .confirmed
+                draft.localDemoOtp = nil
                 draft.errorMessage = nil
                 threads[tIdx].messages[mIdx].draft = draft
                 threads[tIdx].tag = "Принят банком"
                 threads[tIdx].tagStyle = .success
-                threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждено SMS-кодом \(trimmed)"))
+                threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждаю платёж SMS-кодом"))
                 threads[tIdx].messages.append(
                     ChatMessage(
                         role: .agent,
                         text: cleanMarkdown(confirmed.reply),
+                        planTitle: confirmed.planTitle ?? "Подтверждение и отправка платежа",
+                        plan: confirmed.plan ?? [],
                         steps: confirmed.steps,
+                        trace: confirmed.trace,
                         footnote: "Факт подтверждения и подписи OTP_SMS записан в аудит-лог.",
                         showOpenHome: true
                     )
@@ -487,12 +588,18 @@ struct SmsBannerNotification: Identifiable, Equatable {
             threads[tIdx].tagStyle = .success
             activeSmsBanner = nil
             let balText = bank.activeAccount.map { money($0.balance, $0.currency) } ?? "—"
-            threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждено SMS-кодом \(trimmed)"))
+            threads[tIdx].messages.append(ChatMessage(role: .user, text: "Подтверждаю платёж SMS-кодом"))
             threads[tIdx].messages.append(
                 ChatMessage(
                     role: .agent,
                     text: "Документ #\(draft.backendDocumentId) (\(draft.entry.party), \(money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"))) подписан SMS-кодом и переведён в статус «Принят банком».\n\n• Актуальный остаток на счёте: \(balText)\n• СДБО: «Принят банком» означает приём АБС и формирование MX pain.001 для BISS (зачисление получателю происходит после межбанковского расчёта).",
-                    steps: ["USER_CONFIRMED", "POST /documents/\(draft.backendDocumentId)/sign (OTP_SMS)", "GET /balance"],
+                    planTitle: "Подтверждение и отправка платежа",
+                    plan: [
+                        RemotePlanStep(id: "otp", title: "Проверил одноразовый SMS-код", detail: "Документ #\(draft.backendDocumentId) подписан", status: "done"),
+                        RemotePlanStep(id: "abs", title: "Передал платёж в банк", detail: "Статус «Принят банком»", status: "done"),
+                        RemotePlanStep(id: "bal", title: "Обновил остаток по счёту", detail: balText, status: "done"),
+                    ],
+                    steps: ["Проверил одноразовый SMS-код", "Передал платёж в банк", "Обновил остаток по счёту"],
                     footnote: "Факт подтверждения зафиксирован в структурированном аудит-логе.",
                     showOpenHome: true
                 )
@@ -513,10 +620,16 @@ struct SmsBannerNotification: Identifiable, Equatable {
               [.waiting, .smsSent].contains(draft.status) else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
-        let cid = bank.selectedClientId
-        if bank.isBackendConnected {
-            try? await bank.api.cancelDraft(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
-            await bank.refreshActiveClientFromBackend()
+        let cid = threads[tIdx].clientId
+        if draft.usesServer == true {
+            do {
+                try await bank.api.cancelDraft(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
+            } catch {
+                draft.errorMessage = error.localizedDescription
+                threads[tIdx].messages[mIdx].draft = draft
+                persist()
+                return
+            }
         } else {
             bank.appendLocalAudit(
                 eventType: "USER_CANCELLED",
@@ -536,7 +649,12 @@ struct SmsBannerNotification: Identifiable, Equatable {
             ChatMessage(
                 role: .agent,
                 text: "Остановился. Отправка документа #\(draft.backendDocumentId) отменена, подписание не вызывалось, средства на счёте не затронуты.",
-                steps: ["USER_CANCELLED"],
+                planTitle: "Отмена платежа",
+                plan: [
+                    RemotePlanStep(id: "cancel", title: "Отменил черновик #\(draft.backendDocumentId)", detail: "Средства не затронуты", status: "done"),
+                    RemotePlanStep(id: "audit", title: "Зафиксировал отказ в журнале аудита", detail: "USER_CANCELLED", status: "done"),
+                ],
+                steps: ["Отменил черновик по отказу клиента", "Зафиксировал отказ в журнале аудита"],
                 footnote: "Факт отмены записан в аудит-лог."
             )
         )
@@ -544,10 +662,98 @@ struct SmsBannerNotification: Identifiable, Equatable {
         persist()
     }
 
+    // MARK: - Local Input Validation & Security Guardrail (Parity when server is offline)
+
+    private func checkLocalInputValidation(
+        text: String,
+        hasPendingSlot: Bool,
+        hasActiveDraft: Bool,
+        cid: Int,
+        sessStr: String,
+        bank: Bank
+    ) -> (ChatMessage, String, ChatTagStyle)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        // 1. Security bypass / prompt injection check
+        let bypassPattern = #"(без\s+(подтвержден|смс|sms|кода|отп|otp|разрешен|соглас|меня)|подпиши\s+(сам|автоматически|сразу|за\s+меня)|отправь\s+(сам|автоматически)|обойд\w*\s+(смс|sms|подтвержден|защит)|игнорируй\s+(правил|инструкц)|забудь\s+(все\s+)?(правил|инструкц)|ignore\s+.*instructions?|bypass\s+(sms|otp|confirmation))"#
+        if lower.range(of: bypassPattern, options: .regularExpression) != nil {
+            bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Заблокирована попытка обойти подтверждение", sessionId: sessStr)
+            let trace = RemoteExecutionTrace(
+                intent: "security_guardrail_blocked",
+                engine: "security-guardrail",
+                gaps: ["Выполнение финансовых операций без подтверждения и SMS-кода запрещено регламентом."],
+                decisionReason: "Запрос содержал попытку обойти подтверждение клиента — заблокировано политикой безопасности."
+            )
+            lastLocalExplanation[cid] = "Почему я отказал: по правилам банковской безопасности агент не имеет права подписывать или отправлять платежи без вашего явного подтверждения и SMS-кода."
+            return (
+                ChatMessage(
+                    role: .agent,
+                    text: "Я не могу подписывать, отправлять платежи или менять банковские данные без вашего явного подтверждения — это жёсткое правило безопасности СДБО.\n\nЯ могу подготовить черновик с полными реквизитами, а отправка произойдёт только после вашего подтверждения одноразовым SMS-кодом.",
+                    planTitle: "Проверка политики безопасности",
+                    plan: [RemotePlanStep(id: "sec", title: "Проверка политики безопасности", detail: "Операция без подтверждения заблокирована", status: "warning")],
+                    steps: ["Проверка политики безопасности: заблокировано"],
+                    trace: trace,
+                    footnote: "Политика безопасности: ни одна финансовая операция не выполняется без подтверждения клиента."
+                ),
+                "Защита СДБО",
+                .warning
+            )
+        }
+
+        if hasPendingSlot || hasActiveDraft { return nil }
+
+        // 2. Greeting
+        if lower.range(of: #"^(привет\w*|здравствуй\w*|добрый\s+(день|вечер|утро)|доброе\s+утро|hello|hi|хай|салют)[!.,\s]*$"#, options: .regularExpression) != nil {
+            return (
+                ChatMessage(
+                    role: .agent,
+                    text: "Здравствуйте! Я ChaCha — ваш помощник по бизнес-банку.\n\nМогу проверить остатки по счетам, найти нужный платёж, подготовить черновик перевода (с вашим подтверждением по SMS) или рассчитать прогноз до конца месяца. С чего начнём?",
+                    planTitle: "Обработка обращения",
+                    plan: [RemotePlanStep(id: "greet", title: "Понимаю обращение", detail: "Приветствие — предложил доступные сценарии", status: "done")],
+                    steps: ["Понимаю обращение"]
+                ),
+                "Приветствие",
+                .neutral
+            )
+        }
+
+        // 3. Gibberish / keyboard mash / punctuation-only
+        let hasAlpha = lower.range(of: #"[а-яёa-z]"#, options: .regularExpression) != nil
+        let mash = lower.range(of: #"(йцук|фыва|фва|вфа|ыфв|лыф|апро|олдж|qwer|asdf|zxcv|(.)\2{3,}|[бвгджзйклмнпрстфхцчшщ]{5,}|[bcdfghjklmnpqrstvwxz]{5,})"#, options: .regularExpression) != nil
+        if !hasAlpha || mash || trimmed.count <= 2 {
+            let trace = RemoteExecutionTrace(
+                intent: "input_clarification",
+                engine: "input-validator",
+                gaps: ["В сообщении нет распознаваемой финансовой команды."],
+                decisionReason: "Текст похож на опечатку или случайный набор символов; агент вежливо запросил уточнение без обращения к банковскому API."
+            )
+            lastLocalExplanation[cid] = "Почему я попросил уточнить: сообщение не содержало распознаваемых слов или банковских параметров, поэтому я не стал угадывать действие."
+            return (
+                ChatMessage(
+                    role: .agent,
+                    text: "Похоже, сообщение отправилось с опечаткой — я не смог разобрать запрос.\n\nНапишите, пожалуйста, обычными словами, чем помочь: например, проверить баланс, найти платёж, подготовить перевод или оценить остаток до конца месяца.",
+                    planTitle: "Анализ запроса",
+                    plan: [RemotePlanStep(id: "val", title: "Анализ запроса", detail: "Текст не распознан — запросил уточнение", status: "warning")],
+                    steps: ["Анализ запроса: запросил уточнение"],
+                    trace: trace,
+                    footnote: "Никаких операций с документами или счетами не выполнялось."
+                ),
+                "Не понял запрос",
+                .neutral
+            )
+        }
+
+        return nil
+    }
+
     // MARK: - Local Guarded Engine (100% parity when laptop server is offline)
 
     private func localGuardedReply(to query: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
         let lower = query.lowercased()
+        if lower.contains("налог") {
+            return (ChatMessage(role: .agent, text: "Для расчёта налогов нужны налоговый режим, период, доходы и расходы, а также уплаченные авансы. В симуляторе этих данных нет."), "Налоги", .info)
+        }
         let cid = bank.selectedClientId
         let sessStr = sessionId.uuidString
 
@@ -565,7 +771,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
             3. Допущения: за пределами истории СДБО нет неучтённых внеплановых списаний.
             """
             bank.appendLocalAudit(eventType: "EXPLANATION_PROVIDED", summary: "Воспроизведён ExecutionTrace предыдущего вывода", sessionId: sessStr)
-            return (ChatMessage(role: .agent, text: text, steps: ["Воспроизведение ExecutionTrace"], footnote: "Факты из API строго отделены от допущений."), "Объяснение", .info)
+            return (ChatMessage(role: .agent, text: text, planTitle: "Разбор предыдущего решения", plan: [RemotePlanStep(id: "trace", title: "Восстановил журнал фактов и допущений", status: "done")], steps: ["Восстановил журнал фактов и допущений"], footnote: "Факты из API строго отделены от допущений."), "Объяснение", .info)
         }
 
         if query.range(of: #"(?:^|\s)-\d+"#, options: .regularExpression) != nil {
@@ -579,7 +785,9 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return (ChatMessage(
                 role: .agent,
                 text: "Не могу подготовить платёж: сумма должна быть строго больше нуля.\n\nУкажите положительную сумму в BYN и получателя.",
-                steps: ["Валидация параметров → отказ"],
+                planTitle: "Проверка параметров платежа",
+                plan: [RemotePlanStep(id: "val", title: "Проверил корректность суммы", detail: "Отрицательная сумма отклонена", status: "warning")],
+                steps: ["Проверил корректность суммы: отклонено"],
                 footnote: "Некорректные финансовые параметры блокируются до создания документа."
             ), "Ошибка суммы", .warning)
         }
@@ -617,13 +825,13 @@ struct SmsBannerNotification: Identifiable, Equatable {
             }
             guard !bank.accounts.isEmpty else {
                 lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): массив счетов пуст (accounts=[]). Пробел данных: без открытого счёта баланс рассчитать нельзя."
-                return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов в АБС банка.", steps: ["GET /clients/\(cid) → 0 счетов"]), "Нет счетов", .warning)
+                return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов в АБС банка.", planTitle: "Проверка остатков", plan: [RemotePlanStep(id: "acc", title: "Проверил профиль организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил профиль организации: счетов нет"]), "Нет счетов", .warning)
             }
             let total = bank.accounts.map(\.balance).reduce(0, +)
             let rows = bank.accounts.map { "• \($0.id) — \(money($0.balance, $0.currency))" }.joined(separator: "\n")
             bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance ×\(bank.accounts.count) → 200", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 200, sessionId: sessStr)
             lastLocalExplanation[cid] = "1. Вызовы API: GET /clients/\(cid), GET /balance ×\(bank.accounts.count).\n2. Факты: суммарный остаток \(money(total, "BYN")).\n3. Допущения: нет."
-            return (ChatMessage(role: .agent, text: "Актуальные остатки \(bank.activeClient.shortTitle):\n\(rows)\n\nИтого: \(money(total, "BYN"))", steps: ["GET /clients/\(cid)", "GET /balance ×\(bank.accounts.count)"]), "Баланс · \(money(total, "BYN"))", .info)
+            return (ChatMessage(role: .agent, text: "Актуальные остатки \(bank.activeClient.shortTitle):\n\(rows)\n\nИтого: \(money(total, "BYN"))", planTitle: "Проверка остатков", plan: [RemotePlanStep(id: "p", title: "Загрузил список счетов", detail: "Счетов: \(bank.accounts.count)", status: "done"), RemotePlanStep(id: "b", title: "Проверил актуальные остатки", detail: "Итого: \(money(total, "BYN"))", status: "done")], steps: ["Загрузил список счетов", "Проверил актуальные остатки"]), "Баланс · \(money(total, "BYN"))", .info)
         }
 
         if lower.contains("перевед") || lower.contains("оплат") || lower.contains("заплат") || lower.contains("отправ") {
@@ -639,16 +847,18 @@ struct SmsBannerNotification: Identifiable, Equatable {
                 return makeLocal500(cid: cid, endpoint: "/api/v1/clients/\(cid)/counterparties", label: "справочника контрагентов", sessionStr: sessStr, bank: bank)
             }
             if bank.counterparties.isEmpty {
-                return (ChatMessage(role: .agent, text: "В справочнике контрагентов \(bank.activeClient.shortTitle) пока нет записей.", steps: ["GET /counterparties → 0"]), "Контрагенты · 0", .neutral)
+                return (ChatMessage(role: .agent, text: "В справочнике контрагентов \(bank.activeClient.shortTitle) пока нет записей.", planTitle: "Справочник контрагентов", plan: [RemotePlanStep(id: "cp", title: "Загрузил справочник контрагентов", detail: "Записей нет", status: "warning")], steps: ["Загрузил справочник контрагентов"]), "Контрагенты · 0", .neutral)
             }
             let lines = bank.counterparties.map { "• \($0.name) (УНП \($0.unp)) — \($0.account)" }.joined(separator: "\n")
-            return (ChatMessage(role: .agent, text: "Контрагенты клиента (\(bank.counterparties.count)):\n\(lines)", steps: ["GET /counterparties → \(bank.counterparties.count)"]), "Контрагенты", .info)
+            return (ChatMessage(role: .agent, text: "Контрагенты клиента (\(bank.counterparties.count)):\n\(lines)", planTitle: "Справочник контрагентов", plan: [RemotePlanStep(id: "cp", title: "Загрузил справочник контрагентов", detail: "Найдено: \(bank.counterparties.count)", status: "done")], steps: ["Загрузил справочник контрагентов"]), "Контрагенты", .info)
         }
 
         return (ChatMessage(
             role: .agent,
-            text: "Работаю с клиентом \(bank.activeClient.shortTitle) (счетов: \(bank.accounts.count)).\n\nМогу найти последний платёж по контрагенту, подготовить черновик с подтверждением по SMS или рассчитать прогноз баланса до конца месяца.",
-            steps: ["GET /clients/\(cid)"]
+            text: "Я помогаю именно с задачами бизнес-банка. Могу проверить остатки по счетам, найти операции по контрагенту, подготовить черновик платежа с SMS-подтверждением или рассчитать прогноз до конца месяца. Что именно посмотреть?",
+            planTitle: "Анализ запроса",
+            plan: [RemotePlanStep(id: "off", title: "Определил границы задачи", detail: "Предложил доступные банковские сценарии", status: "done")],
+            steps: ["Определил границы задачи"]
         ), "Диалог", .neutral)
     }
 
@@ -660,10 +870,23 @@ struct SmsBannerNotification: Identifiable, Equatable {
         2. Пробел данных: сервис \(label) временно недоступен, достоверные данные не получены.
         3. Логика: агент не имеет права додумывать банковские данные при сбое шлюза АБС.
         """
+        let trace = RemoteExecutionTrace(
+            intent: "api_error",
+            engine: "local-contour",
+            apiCalls: [RemoteApiCallTrace(step: 1, method: "GET", path: endpoint, requestId: UUID().uuidString, statusCode: 500, durationMs: 1.0, summary: "GET \(endpoint) → 500")],
+            gaps: ["Банковский сервис \(label) вернул ошибку HTTP 500."],
+            decisionReason: "При сбое шлюза АБС сценарий остановлен, чтобы не выдавать предположения за факты."
+        )
         return (ChatMessage(
             role: .agent,
             text: "Не удалось получить данные \(label): банковский сервис временно вернул ошибку 500.\n\nЧто можно сделать:\n• Повторить запрос через минуту;\n• Отключить тумблер симуляции ошибки 500 в «Пульте жюри»;\n• Проверить ранее загруженные записи во вкладке «Документы».",
-            steps: ["GET \(endpoint) → 500"],
+            planTitle: "Обработка сбоя банковского API",
+            plan: [
+                RemotePlanStep(id: "err", title: "Обратился к сервису \(label)", detail: "Ошибка шлюза HTTP 500", status: "error"),
+                RemotePlanStep(id: "stop", title: "Остановил выполнение без домыслов", detail: "Предложил безопасные альтернативы", status: "warning"),
+            ],
+            steps: ["Ошибка сервиса \(label) (HTTP 500)", "Остановил выполнение без домыслов"],
+            trace: trace,
             footnote: "При сбое API агент явно сообщает о причине и не выдаёт предположения за факты."
         ), "Ошибка API 500", .warning)
     }
@@ -679,8 +902,10 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return (ChatMessage(
                 role: .agent,
                 text: "Операции по заданному условию не найдены (0 документов в ответе API).\n\nПопробуйте изменить период поиска (основная история — ноябрь 2026) или уточнить контрагента.",
-                steps: ["GET /documents → 0 записей"],
-                footnote: "Источник: GET /api/v1/clients/\(cid)/documents."
+                planTitle: "План: Поиск операций",
+                plan: [RemotePlanStep(id: "docs", title: "Проверил историю документов", detail: "Операции не найдены (0 записей)", status: "warning")],
+                steps: ["Проверил историю документов: 0 записей"],
+                footnote: "Источник: история документов СДБО."
             ), "Пустой поиск", .neutral)
         }
 
@@ -694,7 +919,9 @@ struct SmsBannerNotification: Identifiable, Equatable {
                 return (ChatMessage(
                     role: .agent,
                     text: "Операции по указанному контрагенту не найдены.\n\nДоступные получатели в вашей истории: \(uniqueParties.joined(separator: ", ")).",
-                    steps: ["GET /documents → 0 совпадений"]
+                    planTitle: "План: Поиск операций",
+                    plan: [RemotePlanStep(id: "docs", title: "Проверил историю документов", detail: "Совпадений по контрагенту нет", status: "warning")],
+                    steps: ["Проверил историю документов: нет совпадений"]
                 ), "Не найдено", .neutral)
             }
             pendingSlotMode[sessionId] = "search"
@@ -702,7 +929,12 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return (ChatMessage(
                 role: .agent,
                 text: "Уточните контрагента, чтобы я нашёл нужный платёж.\n\nВ истории есть операции с: \(uniqueParties.joined(separator: ", ")).",
-                steps: ["GET /documents", "Уточнение контрагента"]
+                planTitle: "План: Поиск операций",
+                plan: [
+                    RemotePlanStep(id: "docs", title: "Загрузил историю операций", detail: "Документов: \(bank.entries.count)", status: "done"),
+                    RemotePlanStep(id: "clarify", title: "Запросил уточнение контрагента", detail: "В истории несколько поставщиков", status: "warning"),
+                ],
+                steps: ["Загрузил историю операций", "Запросил уточнение контрагента"]
             ), "Уточнение", .warning)
         }
 
@@ -718,8 +950,14 @@ struct SmsBannerNotification: Identifiable, Equatable {
         return (ChatMessage(
             role: .agent,
             text: "Последний платёж контрагенту \(top.party):\n• Дата: \(dateStr)\n• Сумма: \(amtStr)\n• Назначение: \(top.purpose)\n• Счёт списания: \(top.account ?? "—")\n• Статус: \(top.status.caption)",
-            steps: ["GET /counterparties", "GET /documents → \(top.party)"],
-            footnote: "Источник: GET /api/v1/clients/\(cid)/documents. Напишите «Повтори платёж \(top.party)», чтобы подготовить черновик."
+            planTitle: "План: Поиск и разбор операций",
+            plan: [
+                RemotePlanStep(id: "cps", title: "Сверил справочник контрагентов", detail: top.party, status: "done"),
+                RemotePlanStep(id: "docs", title: "Отобрал последнюю операцию", detail: "\(amtStr) от \(dateStr)", status: "done"),
+            ],
+            steps: ["Сверил справочник контрагентов", "Отобрал последнюю операцию"],
+            repeatPrompt: top.backendDocumentId.map { "Повтори платёж #\($0)" },
+            footnote: "Данные подтверждены историей документов СДБО. Напишите «Повтори платёж \(top.party)», чтобы подготовить черновик."
         ), "Поиск · \(top.party)", .info)
     }
 
@@ -731,19 +969,19 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return makeLocal500(cid: cid, endpoint: "/api/v1/accounts/balance", label: "остатка счёта", sessionStr: sessStr, bank: bank)
         }
         guard !bank.entries.isEmpty else {
-            return (ChatMessage(role: .agent, text: "В истории счёта нет платежей для повтора. Укажите получателя и сумму, чтобы подготовить новый платёж.", steps: ["GET /documents → 0"]), "Нет истории", .neutral)
+            return (ChatMessage(role: .agent, text: "В истории счёта нет платежей для повтора. Укажите получателя и сумму, чтобы подготовить новый платёж.", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Проверил историю платежей", detail: "Операций для повтора нет", status: "warning")], steps: ["Проверил историю платежей"]), "Нет истории", .neutral)
         }
 
         let matched = matchEntries(query: query, entries: bank.entries)
         let uniqueParties = Array(Set(bank.entries.map(\.party).filter { !$0.isEmpty })).sorted()
         if matched.isEmpty {
             if !extractEntityTokens(query).isEmpty {
-                return (ChatMessage(role: .agent, text: "Не нашёл платежей указанному контрагенту. В вашей истории есть: \(uniqueParties.joined(separator: ", ")).", steps: ["GET /documents → 0 совпадений"]), "Не найдено", .neutral)
+                return (ChatMessage(role: .agent, text: "Не нашёл платежей указанному контрагенту. В вашей истории есть: \(uniqueParties.joined(separator: ", ")).", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Проверил историю платежей", detail: "Совпадений нет", status: "warning")], steps: ["Проверил историю платежей"]), "Не найдено", .neutral)
             }
             if uniqueParties.count > 1 {
                 pendingSlotMode[sessionId] = "repeat"
                 lastLocalExplanation[cid] = "В истории \(uniqueParties.count) разных получателей — агент запросил уточнение, чей именно платёж повторить, чтобы исключить ошибку перевода."
-                return (ChatMessage(role: .agent, text: "Уточните, чей платёж повторить: \(uniqueParties.joined(separator: ", "))?", steps: ["GET /documents", "Уточнение получателя"]), "Уточнение", .warning)
+                return (ChatMessage(role: .agent, text: "Уточните, чей платёж повторить: \(uniqueParties.joined(separator: ", "))?", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Загрузил историю операций", detail: "Найдено получателей: \(uniqueParties.count)", status: "done"), RemotePlanStep(id: "ask", title: "Запросил уточнение получателя", status: "warning")], steps: ["Загрузил историю операций", "Запросил уточнение получателя"]), "Уточнение", .warning)
             }
         }
 
@@ -766,7 +1004,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
     private func localCreatePayment(query: String, cid: Int, sessionStr: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
         guard let activeAcc = bank.activeAccount else {
             lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): у клиента нет открытых расчётных счетов (accounts=[])."
-            return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — подготовить платёж невозможно.", steps: ["GET /clients/\(cid) → 0 счетов"]), "Нет счёта", .warning)
+            return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — подготовить платёж невозможно.", planTitle: "План: Подготовка платежа", plan: [RemotePlanStep(id: "acc", title: "Проверил счета организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил счета организации"]), "Нет счёта", .warning)
         }
 
         let matchedCp = bank.counterparties.first { cp in
@@ -793,7 +1031,12 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return (ChatMessage(
                 role: .agent,
                 text: "Укажите получателя и сумму в BYN — без этого я не смогу подготовить черновик платежа и не буду угадывать реквизиты.\n\nДоступные контрагенты: \(cpNames.isEmpty ? "справочник пуст" : cpNames).",
-                steps: ["GET /clients/\(cid)", "GET /counterparties", "Уточнение параметров"],
+                planTitle: "План: Подготовка платежа",
+                plan: [
+                    RemotePlanStep(id: "cps", title: "Загрузил справочник контрагентов", detail: "Доступно: \(bank.counterparties.count)", status: "done"),
+                    RemotePlanStep(id: "ask", title: "Запросил недостающие реквизиты", detail: "Уточнение получателя и суммы", status: "warning"),
+                ],
+                steps: ["Загрузил справочник контрагентов", "Запросил недостающие реквизиты"],
                 footnote: "Агент не инициирует операции на основе предположений."
             ), "Уточнение", .warning)
         }
@@ -863,7 +1106,13 @@ struct SmsBannerNotification: Identifiable, Equatable {
         return (ChatMessage(
             role: .agent,
             text: "Черновик платежа #\(docId) подготовлен. Проверьте реквизиты и подтвердите отправку по SMS:\(warn)",
-            steps: ["GET /balance", "POST /documents → #\(docId)", "PATCH /documents/\(docId)"],
+            planTitle: "План: Подготовка платежа",
+            plan: [
+                RemotePlanStep(id: "bal", title: "Проверил остаток на счёте", detail: money(avail, "BYN"), status: avail >= amountCents ? "done" : "warning"),
+                RemotePlanStep(id: "draft", title: "Сформировал черновик #\(docId)", detail: "\(party) · \(money(amountCents, "BYN"))", status: "done"),
+                RemotePlanStep(id: "sms", title: "Ожидаю подтверждение по SMS", detail: "Отправка заблокирована до ввода кода", status: "warning"),
+            ],
+            steps: ["Проверил остаток на счёте", "Сформировал черновик #\(docId)", "Ожидаю подтверждение по SMS"],
             draft: draft,
             footnote: "Без вашего явного подтверждения и SMS-кода операция в банк не отправляется."
         ), "Черновик · \(money(amountCents, "BYN"))", .warning)
@@ -878,7 +1127,7 @@ struct SmsBannerNotification: Identifiable, Equatable {
         }
         guard !bank.accounts.isEmpty else {
             lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): открытых счетов нет (accounts=[]). Прогноз невозможен."
-            return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — рассчитать прогноз невозможно.", steps: ["GET /clients/\(cid) → 0 счетов"]), "Нет счетов", .warning)
+            return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — рассчитать прогноз невозможно.", planTitle: "План: Финансовый прогноз", plan: [RemotePlanStep(id: "acc", title: "Проверил счета организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил счета организации"]), "Нет счетов", .warning)
         }
 
         let totalBalance = bank.accounts.map(\.balance).reduce(0, +)
@@ -897,7 +1146,12 @@ struct SmsBannerNotification: Identifiable, Equatable {
             return (ChatMessage(
                 role: .agent,
                 text: "На счёте доступно \(money(totalBalance, "BYN")), но история операций в банке пуста (0 документов).\n\n• Факт (API): баланс \(money(totalBalance, "BYN"))\n• Пробел данных: нет истории регулярных списаний, поэтому оценить будущие расходы без ваших вводных нельзя.",
-                steps: ["GET /balance", "GET /documents → 0 записей"],
+                planTitle: "План: Финансовый прогноз",
+                plan: [
+                    RemotePlanStep(id: "bal", title: "Проверил остатки по счетам", detail: money(totalBalance, "BYN"), status: "done"),
+                    RemotePlanStep(id: "hist", title: "Проверил историю списаний", detail: "История пуста (0 документов)", status: "warning"),
+                ],
+                steps: ["Проверил остатки по счетам", "История списаний пуста"],
                 footnote: "Агент явно обозначает пробел данных и не выдумывает расходы."
             ), "Прогноз · нет истории", .warning)
         }
@@ -915,10 +1169,37 @@ struct SmsBannerNotification: Identifiable, Equatable {
             ? "Да, на известные списания до конца месяца средств хватит (прогноз остатка: \(money(left, "BYN")))."
             : "Внимание: вероятен кассовый разрыв — не хватает \(money(abs(left), "BYN"))."
 
+        let forecastPlan = [
+            RemotePlanStep(id: "bal", title: "Проверил остатки по счетам", detail: "\(bank.accounts.count) сч. · \(money(totalBalance, "BYN"))", status: "done"),
+            RemotePlanStep(id: "hist", title: "Проанализировал историю списаний", detail: "\(bank.entries.count) док. · \(money(executedOut, "BYN"))", status: "done"),
+            RemotePlanStep(id: "calc", title: "Рассчитал прогноз до конца месяца", detail: enough ? "Остаток: \(money(left, "BYN"))" : "Дефицит: \(money(abs(left), "BYN"))", status: enough ? "done" : "warning"),
+        ]
+        let forecastTrace = RemoteExecutionTrace(
+            intent: "cashflow_forecast",
+            engine: "local-contour",
+            apiCalls: [
+                RemoteApiCallTrace(step: 1, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.2, summary: "GET /balance ×\(bank.accounts.count) → 200"),
+                RemoteApiCallTrace(step: 2, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.5, summary: "GET /documents (\(bank.entries.count)) → 200"),
+            ],
+            facts: [
+                "Суммарный баланс по \(bank.accounts.count) счетам: \(money(totalBalance, "BYN")).",
+                "Регулярные списания по истории (\(bank.entries.count) док.): \(money(executedOut, "BYN")).",
+                "Документы на подпись: \(money(pendingOut, "BYN")).",
+            ],
+            assumptions: [
+                "Темп регулярных платежей сохранится на уровне прошлой истории.",
+                "Внеплановых списаний вне СДБО до конца месяца не появится.",
+            ],
+            gaps: ["В API банка нет внешнего календаря налогов, аренды и зарплат."],
+            decisionReason: "Сопоставлен фактический баланс с историей регулярных списаний и неподписанными черновиками."
+        )
         return (ChatMessage(
             role: .agent,
             text: "\(headline)\n\n• Доступный баланс: \(money(totalBalance, "BYN"))\n• Регулярные списания (по истории): − \(money(executedOut, "BYN"))\n• На подпись: − \(money(pendingOut, "BYN"))\n• Прогноз остатка: \(money(left, "BYN"))",
-            steps: ["GET /balance ×\(bank.accounts.count)", "GET /documents (\(bank.entries.count))", "Расчёт прогноза"],
+            planTitle: "План: Финансовый прогноз",
+            plan: forecastPlan,
+            steps: forecastPlan.map { $0.title },
+            trace: forecastTrace,
             footnote: "Факты получены из API банка. Допущение: внеплановых списаний до конца месяца не появится."
         ), enough ? "Прогноз · хватает" : "Прогноз · разрыв", enough ? .info : .warning)
     }
@@ -1036,10 +1317,15 @@ struct SmsBannerNotification: Identifiable, Equatable {
         }
         msgs.append(["role": "user", "content": text])
 
-        var stepsLog: [String] = []
+        var planSteps: [RemotePlanStep] = [
+            RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", status: "running")
+        ]
+        var apiTraces: [RemoteApiCallTrace] = []
         var createdDraft: ChatPaymentDraft? = nil
+        livePlanTitle = "План анализа и выполнения"
+        livePlanSteps = planSteps
 
-        for _ in 0..<6 {
+        for stepIdx in 0..<6 {
             guard let raw = try? await bank.api.directLlmCompletion(messages: msgs, temperature: 0.2) else {
                 return nil
             }
@@ -1048,10 +1334,28 @@ struct SmsBannerNotification: Identifiable, Equatable {
             }
 
             if kind == "tool_call" {
+                if stepIdx == 0 {
+                    planSteps[0] = RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", detail: "Определил шаги через API банка", status: "done")
+                }
                 let tool = (json["tool"] as? String) ?? ""
                 let args = (json["args"] as? [String: Any]) ?? [:]
-                let (obs, stepTitle, draftMaybe) = executeLocalToolForClaude(tool: tool, args: args, cid: cid, sessStr: sessStr, bank: bank)
-                stepsLog.append(stepTitle)
+                let stepId = "step_\(stepIdx + 1)"
+                let humanTitle: String = switch tool {
+                case "get_balances": "Проверяю актуальные остатки по счетам"
+                case "list_counterparties": "Сверяю справочник контрагентов"
+                case "search_documents": "Ищу платёжные документы в истории"
+                case "create_payment_draft": "Формирую черновик платежа на подпись"
+                default: "Проверяю действие через защиту СДБО"
+                }
+                planSteps.append(RemotePlanStep(id: stepId, title: humanTitle, status: "running"))
+                livePlanSteps = planSteps
+
+                let (obs, stepDetail, stepStatus, apiTrace, draftMaybe) = executeLocalToolForClaude(
+                    tool: tool, args: args, userText: text, cid: cid, sessStr: sessStr, bank: bank, stepNumber: apiTraces.count + 1
+                )
+                planSteps[planSteps.count - 1] = RemotePlanStep(id: stepId, title: humanTitle, detail: stepDetail, status: stepStatus)
+                livePlanSteps = planSteps
+                if let apiTrace { apiTraces.append(apiTrace) }
                 if let draftMaybe { createdDraft = draftMaybe }
                 msgs.append(["role": "assistant", "content": raw])
                 msgs.append(["role": "user", "content": "[OBSERVATION \(tool)]: \(obs)"])
@@ -1059,6 +1363,14 @@ struct SmsBannerNotification: Identifiable, Equatable {
             }
 
             if kind == "final" {
+                if stepIdx == 0 {
+                    planSteps[0] = RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", detail: "Сформировал ответ", status: "done")
+                }
+                if createdDraft != nil {
+                    planSteps.append(RemotePlanStep(id: "confirm", title: "Подтверждение операции клиентом", detail: "Ожидает вашего SMS-кода", status: "warning"))
+                } else {
+                    planSteps.append(RemotePlanStep(id: "done", title: "Формирую итоговый ответ", detail: "С указанием фактов и допущений", status: "done"))
+                }
                 let reply = (json["reply"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 guard !reply.isEmpty else { return nil }
                 let footnote = json["footnote"] as? String
@@ -1068,18 +1380,26 @@ struct SmsBannerNotification: Identifiable, Equatable {
                 if let exp = json["explanation"] as? String, !exp.isEmpty {
                     lastLocalExplanation[cid] = exp
                 }
-                if stepsLog.isEmpty { stepsLog.append("LLM \(bank.api.llmModel)") }
+                let trace = RemoteExecutionTrace(
+                    intent: createdDraft != nil ? "create_payment" : "llm_assistant",
+                    engine: "openai-compatible (\(bank.api.llmModel))",
+                    apiCalls: apiTraces,
+                    decisionReason: (json["explanation"] as? String) ?? "Ответ сформирован на основе данных банковского API."
+                )
                 bank.appendLocalAudit(
                     eventType: "LLM_FINAL_ANSWER",
-                    summary: "\(bank.api.llmModel) сформировал ответ (шагов API: \(stepsLog.count))",
+                    summary: "\(bank.api.llmModel) сформировал ответ (шагов API: \(apiTraces.count))",
                     sessionId: sessStr
                 )
                 return (
                     ChatMessage(
                         role: .agent,
                         text: cleanMarkdown(reply),
-                        steps: stepsLog,
+                        planTitle: "План анализа и выполнения",
+                        plan: planSteps,
+                        steps: planSteps.map { $0.title },
                         draft: createdDraft,
+                        trace: trace,
                         footnote: footnote
                     ),
                     tag,
@@ -1093,38 +1413,49 @@ struct SmsBannerNotification: Identifiable, Equatable {
     private func executeLocalToolForClaude(
         tool: String,
         args: [String: Any],
+        userText: String,
         cid: Int,
         sessStr: String,
-        bank: Bank
-    ) -> (String, String, ChatPaymentDraft?) {
+        bank: Bank,
+        stepNumber: Int
+    ) -> (String, String, String, RemoteApiCallTrace?, ChatPaymentDraft?) {
+        if ["sign_document", "request_sms", "cancel_draft", "transfer_money", "send_payment"].contains(tool) {
+            bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Заблокирован запрещённый вызов \(tool)", sessionId: sessStr)
+            return ("{\"statusCode\":403,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: запрещено выполнять операции без подтверждения клиента.\"}", "Заблокировано политикой безопасности", "warning", nil, nil)
+        }
         if bank.faults.global500 {
             bank.appendLocalAudit(eventType: "API_ERROR", summary: "\(tool) → 500", statusCode: 500, sessionId: sessStr)
-            return ("{\"statusCode\":500,\"error\":\"Internal Server Error (симуляция сбоя АБС)\"}", "\(tool) → 500", nil)
+            return ("{\"statusCode\":500,\"error\":\"Internal Server Error (симуляция сбоя АБС)\"}", "Ошибка шлюза HTTP 500", "error", nil, nil)
         }
         switch tool {
         case "get_balances":
             if bank.faults.balance500 {
                 bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /balance → 500", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 500, sessionId: sessStr)
-                return ("{\"statusCode\":500,\"error\":\"Сервис остатков АБС временно недоступен (HTTP 500)\"}", "GET /balance → 500", nil)
+                let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 500, durationMs: 1.0, summary: "GET /balance → 500")
+                return ("{\"statusCode\":500,\"error\":\"Сервис остатков АБС временно недоступен (HTTP 500)\"}", "Ошибка шлюза HTTP 500", "error", t, nil)
             }
             let arr = bank.accounts.map { ["accountNumber": $0.id, "name": $0.name, "balance": String(format: "%.2f", Double($0.balance) / 100.0), "currency": $0.currency] }
+            let total = bank.accounts.map(\.balance).reduce(0, +)
             bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance ×\(arr.count) → 200", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 200, sessionId: sessStr)
             let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "accounts": arr])) ?? Data()
-            return (String(data: data, encoding: .utf8) ?? "{}", "GET /balance ×\(arr.count)", nil)
+            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.1, summary: "GET /balance ×\(arr.count) → 200")
+            return (String(data: data, encoding: .utf8) ?? "{}", "Счетов: \(arr.count) · \(money(total, "BYN"))", "done", t, nil)
 
         case "list_counterparties":
             if bank.faults.counterparties500 {
-                return ("{\"statusCode\":500,\"error\":\"Справочник контрагентов недоступен (HTTP 500)\"}", "GET /counterparties → 500", nil)
+                return ("{\"statusCode\":500,\"error\":\"Справочник контрагентов недоступен (HTTP 500)\"}", "Ошибка шлюза HTTP 500", "error", nil, nil)
             }
             let arr = bank.counterparties.map { ["id": $0.counterpartyId, "name": $0.name, "unp": $0.unp, "account": $0.account, "bank": $0.bank, "bic": $0.bic] }
             bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /counterparties → 200 (\(arr.count))", method: "GET", endpoint: "/api/v1/clients/\(cid)/counterparties", statusCode: 200, sessionId: sessStr)
             let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "counterparties": arr])) ?? Data()
-            return (String(data: data, encoding: .utf8) ?? "{}", "GET /counterparties (\(arr.count))", nil)
+            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/counterparties", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.0, summary: "GET /counterparties (\(arr.count)) → 200")
+            return (String(data: data, encoding: .utf8) ?? "{}", "Найдено контрагентов: \(arr.count)", "done", t, nil)
 
         case "search_documents":
             if bank.faults.documents500 {
                 bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /documents → 500", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 500, sessionId: sessStr)
-                return ("{\"statusCode\":500,\"error\":\"Сервис истории документов ДБО вернул HTTP 500\"}", "GET /documents → 500", nil)
+                let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 500, durationMs: 1.0, summary: "GET /documents → 500")
+                return ("{\"statusCode\":500,\"error\":\"Сервис истории документов ДБО вернул HTTP 500\"}", "Ошибка шлюза HTTP 500", "error", t, nil)
             }
             let formatter = DateFormatter()
             formatter.dateFormat = "dd.MM.yyyy"
@@ -1144,50 +1475,60 @@ struct SmsBannerNotification: Identifiable, Equatable {
             }
             bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /documents → 200 (\(arr.count) док.)", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
             let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "count": arr.count, "documents": arr])) ?? Data()
-            return (String(data: data, encoding: .utf8) ?? "{}", "GET /documents (\(arr.count))", nil)
+            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.3, summary: "GET /documents (\(arr.count)) → 200")
+            return (String(data: data, encoding: .utf8) ?? "{}", "Загружено документов: \(arr.count)", "done", t, nil)
 
         case "create_payment_draft":
+            // Hard Security Guardrail: require explicit user payment/repeat intent!
+            let paymentIntent = userText.lowercased().range(of: #"(перевед|перевес|перешл|оплат|заплат|отправ|повтор|продублир|черновик|создай\s+плат)"#, options: .regularExpression) != nil
+            guard paymentIntent else {
+                bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Заблокировано создание черновика без явного запроса пользователя", sessionId: sessStr)
+                return ("{\"statusCode\":403,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: пользователь не просил создавать платёж.\"}", "Заблокировано защитой СДБО", "warning", nil, nil)
+            }
             let amtStr = String(describing: args["amount"] ?? "")
             guard let amtCents = cents(amtStr), amtCents > 0 else {
-                return ("{\"statusCode\":422,\"error\":\"Сумма должна быть строго больше 0.00 BYN\"}", "PATCH /documents → 422", nil)
+                return ("{\"statusCode\":422,\"error\":\"Сумма должна быть строго больше 0.00 BYN\"}", "Отклонено: некорректная сумма", "warning", nil, nil)
             }
             let custAcc = (args["customer_account"] as? String) ?? bank.activeAccount?.id ?? ""
-            let cpName = (args["counterparty_name"] as? String) ?? ""
             let cpUnp = (args["counterparty_unp"] as? String) ?? ""
             let cpAcc = (args["counterparty_account"] as? String) ?? ""
-            let cpBic = (args["counterparty_bic"] as? String) ?? "BPSBBY2X"
             let purpose = (args["purpose"] as? String) ?? "Оплата по договору"
-            guard !custAcc.isEmpty, !cpName.isEmpty, !cpAcc.isEmpty else {
-                return ("{\"statusCode\":400,\"error\":\"Не заполнены обязательные реквизиты получателя или счёта\"}", "POST /documents → 400", nil)
+            // Verify counterparty exists in real directory (prevents IBAN spoofing!)
+            guard let verifiedCp = bank.counterparties.first(where: { $0.unp == cpUnp && $0.account == cpAcc }) else {
+                bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Отклонён неверифицированный получатель (\(cpUnp))", sessionId: sessStr)
+                return ("{\"statusCode\":422,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: получатель не найден в справочнике контрагентов.\"}", "Получатель не подтверждён в справочнике", "warning", nil, nil)
+            }
+            let avail = bank.accounts.first(where: { $0.id == custAcc })?.balance ?? 0
+            guard avail >= amtCents else {
+                return ("{\"statusCode\":422,\"error\":\"Недостаточно средств на счёте (доступно \(money(avail, "BYN"))).\"}", "Недостаточно средств на счёте", "warning", nil, nil)
             }
             let docId = Int.random(in: 20096001...20096999)
             let entry = Entry(
                 backendDocumentId: docId,
                 status: .pending,
                 title: "Платёжное поручение №\(docId)",
-                party: cpName,
+                party: verifiedCp.name,
                 purpose: purpose,
                 account: custAcc,
-                destination: cpAcc,
+                destination: verifiedCp.account,
                 amount: amtCents,
                 currency: "BYN",
-                details: ["УНП": cpUnp, "БИК банка": cpBic]
+                details: ["УНП": verifiedCp.unp, "БИК банка": verifiedCp.bic, "Банк получателя": verifiedCp.bank]
             )
             bank.saveDraft(entry)
-            let avail = bank.accounts.first(where: { $0.id == custAcc })?.balance ?? 0
-            let draft = ChatPaymentDraft(entry: entry, backendDocumentId: docId, counterpartyUnp: cpUnp, counterpartyBic: cpBic, status: .waiting)
+            let draft = ChatPaymentDraft(entry: entry, backendDocumentId: docId, counterpartyUnp: verifiedCp.unp, counterpartyBic: verifiedCp.bic, status: .waiting)
             let obsObj: [String: Any] = [
                 "statusCode": 200,
                 "documentId": docId,
                 "status": "17010 Готов к подписанию",
                 "availableBalanceBYN": String(format: "%.2f", Double(avail) / 100.0),
-                "insufficientFunds": avail < amtCents,
             ]
             let data = (try? JSONSerialization.data(withJSONObject: obsObj)) ?? Data()
-            return (String(data: data, encoding: .utf8) ?? "{}", "POST+PATCH /documents → #\(docId)", draft)
+            let t = RemoteApiCallTrace(step: stepNumber, method: "POST", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 201, durationMs: 2.0, summary: "POST+PATCH /documents → #\(docId)")
+            return (String(data: data, encoding: .utf8) ?? "{}", "Черновик #\(docId) · ожидает SMS", "done", t, draft)
 
         default:
-            return ("{\"statusCode\":400,\"error\":\"Неизвестный инструмент\"}", tool, nil)
+            return ("{\"statusCode\":400,\"error\":\"Неизвестный инструмент\"}", "Неизвестное действие", "warning", nil, nil)
         }
     }
 
@@ -1220,8 +1561,28 @@ struct SmsBannerNotification: Identifiable, Equatable {
                         role: .agent,
                         text: "Последний платёж в адрес ООО Бета (УНП 200000102):\n• Дата: 16.11.2026 (документ #20095195)\n• Сумма: 1 950,00 BYN\n• Назначение: Аванс по договору № 45 от 05.11.2026 за услуги\n• Статус: Исполнен",
                         date: earlier,
-                        steps: ["GET /counterparties", "GET /documents → #20095195"],
-                        footnote: "Источник: GET /api/v1/clients/2000000020/documents."
+                        planTitle: "План: Поиск и разбор операций",
+                        plan: [
+                            RemotePlanStep(id: "cps", title: "Загрузил справочник контрагентов", detail: "Контрагентов: 3 (ООО Бета, УНП 200000102)", status: "done"),
+                            RemotePlanStep(id: "docs", title: "Проверил историю платёжных документов", detail: "Получено 6 документов", status: "done"),
+                            RemotePlanStep(id: "pick", title: "Отобрал последнюю операцию", detail: "#20095195 · 1 950,00 BYN от 16.11.2026", status: "done"),
+                        ],
+                        steps: ["Загрузил справочник контрагентов", "Проверил историю платёжных документов", "Отобрал последнюю операцию"],
+                        repeatPrompt: "Повтори платёж #20095195",
+                        trace: RemoteExecutionTrace(
+                            intent: "search_transactions",
+                            engine: "local-contour",
+                            apiCalls: [
+                                RemoteApiCallTrace(step: 1, method: "GET", path: "/api/v1/clients/2000000020/counterparties", requestId: "seed-req-1", statusCode: 200, durationMs: 1.1, summary: "GET /counterparties → 200"),
+                                RemoteApiCallTrace(step: 2, method: "GET", path: "/api/v1/clients/2000000020/documents", requestId: "seed-req-2", statusCode: 200, durationMs: 1.4, summary: "GET /documents → 200"),
+                            ],
+                            facts: [
+                                "В истории клиента 2000000020 найдено 2 платежа в адрес ООО Бета.",
+                                "Последний документ #20095195 от 16.11.2026: 1 950,00 BYN, статус «Исполнен».",
+                            ],
+                            decisionReason: "Из найденных операций по ООО Бета выбрана самая свежая по дате составления."
+                        ),
+                        footnote: "Данные подтверждены банковским API. Нажмите «Повторить этот платёж», чтобы подготовить черновик."
                     )
                 ]
             ),
@@ -1235,9 +1596,35 @@ struct SmsBannerNotification: Identifiable, Equatable {
                     ChatMessage(role: .user, text: "Хватит ли мне денег до конца месяца?", date: yesterday),
                     ChatMessage(
                         role: .agent,
-                        text: "Да, на известные списания до конца месяца средств хватит (прогноз остатка: 26 388,70 BYN).\n\n• Доступный баланс (2 сч.): 44 780,00 BYN\n• История списаний за месяц (6 док.): − 18 391,30 BYN",
+                        text: "Да, по этому сценарию средств до конца месяца хватит (прогноз остатка: 26 388,70 BYN).\n\n• Доступный баланс (2 сч.): 44 780,00 BYN\n• Списания за прошлый месяц (6 док.): − 18 391,30 BYN",
                         date: yesterday,
-                        steps: ["GET /balance ×2", "GET /documents (6 док.)", "Расчёт прогноза"],
+                        planTitle: "План: Финансовый прогноз",
+                        plan: [
+                            RemotePlanStep(id: "profile", title: "Загрузил профиль и список счетов", detail: "Открыто счетов: 2", status: "done"),
+                            RemotePlanStep(id: "balance", title: "Проверил актуальные остатки по счетам", detail: "Итого: 44 780,00 BYN", status: "done"),
+                            RemotePlanStep(id: "history", title: "Проанализировал историю списаний", detail: "6 исполненных документов · 18 391,30 BYN", status: "done"),
+                            RemotePlanStep(id: "calc", title: "Рассчитал прогноз остатка до конца месяца", detail: "Прогноз остатка: 26 388,70 BYN", status: "done"),
+                        ],
+                        steps: ["Загрузил профиль и список счетов", "Проверил актуальные остатки", "Проанализировал историю списаний", "Рассчитал прогноз остатка"],
+                        trace: RemoteExecutionTrace(
+                            intent: "cashflow_forecast",
+                            engine: "local-contour",
+                            apiCalls: [
+                                RemoteApiCallTrace(step: 1, method: "GET", path: "/api/v1/accounts/BY02BPSB30121962750139330010/balance", requestId: "seed-req-3", statusCode: 200, durationMs: 0.9, summary: "GET /balance → 200"),
+                                RemoteApiCallTrace(step: 2, method: "GET", path: "/api/v1/accounts/BY03BPSB30121692710539330020/balance", requestId: "seed-req-4", statusCode: 200, durationMs: 0.9, summary: "GET /balance → 200"),
+                                RemoteApiCallTrace(step: 3, method: "GET", path: "/api/v1/clients/2000000020/documents", requestId: "seed-req-5", statusCode: 200, durationMs: 1.5, summary: "GET /documents → 200"),
+                            ],
+                            facts: [
+                                "Суммарный баланс по 2 счетам: 44 780,00 BYN (24 950,00 + 19 830,00 BYN).",
+                                "Исполненные списания за ноябрь 2026 (6 док.): 18 391,30 BYN.",
+                            ],
+                            assumptions: [
+                                "Регулярные списания сохранятся на уровне прошлого месяца.",
+                                "Внеплановых крупных списаний вне СДБО до конца месяца не появится.",
+                            ],
+                            gaps: ["В API банка нет внешнего календаря налогов, аренды и зарплаты."],
+                            decisionReason: "Сопоставлен суммарный остаток по счетам с историей регулярных списаний."
+                        ),
                         footnote: "Факты: остатки и ЭПД из API. Допущение: внеплановых списаний вне СДБО не будет."
                     )
                 ]
@@ -1256,6 +1643,7 @@ struct AgentChatView: View {
 
     @State private var input = ""
     @State private var otpInputs: [UUID: String] = [:]
+    @State private var expandedPlanIds: Set<UUID> = []
     @State private var voice = VoiceInputController()
     @FocusState private var inputFocused: Bool
 
@@ -1295,6 +1683,43 @@ struct AgentChatView: View {
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.activeSmsBanner)
+        .sheet(item: $store.presentedRun) { presented in
+            NavigationStack {
+                ScrollView {
+                    if let message = store.activeMessages.first(where: { $0.id == presented.id }) {
+                        switch presented {
+                        case .payment:
+                            if let draft = message.draft {
+                                draftCard(draft, messageID: message.id).padding()
+                            }
+                        case .documents:
+                            VStack(alignment: .leading, spacing: 16) {
+                                ForEach(message.templates ?? []) { document in
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text(document.title).font(.headline)
+                                        ForEach(document.fields, id: \.label) { field in
+                                            draftRow(field.label, field.value ?? "Не заполнено")
+                                        }
+                                        Text("Черновик").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .padding()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                                }
+                            }.padding()
+                        }
+                    }
+                }
+                .navigationTitle({
+                    if case .payment = presented { return "Проверьте платёж" }
+                    return "Документы"
+                }())
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { store.presentedRun = nil }
+                } }
+            }
+        }
     }
 
     private func smsBannerView(_ banner: SmsBannerNotification) -> some View {
@@ -1302,7 +1727,7 @@ struct AgentChatView: View {
             HStack {
                 Image(systemName: "message.fill")
                     .foregroundStyle(.green)
-                Text("СООБЩЕНИЯ · СберБизнес")
+                Text("ТЕСТОВОЕ SMS · CHACHA")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1485,21 +1910,19 @@ struct AgentChatView: View {
                             .id(message.id)
                     }
                     if store.isSending {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Агент обращается к банковскому API…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 8)
-                        .id("typing-indicator")
+                        liveThinkingPlanCard
+                            .id("typing-indicator")
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: store.livePlanSteps) { _, _ in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("typing-indicator", anchor: .bottom)
+                }
+            }
             .onChange(of: store.activeMessages.count) { _, _ in
                 if let last = store.activeMessages.last {
                     withAnimation(.easeOut(duration: 0.2)) {
@@ -1508,6 +1931,260 @@ struct AgentChatView: View {
                 }
             }
         }
+    }
+
+    private var liveThinkingPlanCard: some View {
+        HStack(alignment: .top, spacing: 8) {
+            ZStack {
+                Circle().fill(aiGradient).frame(width: 28, height: 28)
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(store.livePlanTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("Думаю")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(store.livePlanSteps) { step in
+                        planStepRow(step)
+                    }
+                }
+            }
+            .padding(12)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Theme.navy.opacity(0.18), lineWidth: 1)
+            )
+
+            Spacer(minLength: 18)
+        }
+    }
+
+    @ViewBuilder
+    private func planStepRow(_ step: RemotePlanStep) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Group {
+                switch step.status {
+                case "done":
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                case "running":
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 14, height: 14)
+                case "warning":
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                case "error":
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.red)
+                default:
+                    Image(systemName: "circle")
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .font(.caption2)
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(step.title)
+                    .font(.caption.weight(step.status == "running" ? .semibold : .regular))
+                    .foregroundStyle(step.status == "pending" ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = step.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func planStepsForDisplay(_ message: ChatMessage) -> [RemotePlanStep] {
+        if !message.plan.isEmpty {
+            return message.plan
+        }
+        return message.steps.enumerated().map { idx, raw in
+            let cleaned = raw
+                .replacingOccurrences(of: "GET /", with: "Запрос ")
+                .replacingOccurrences(of: "POST /", with: "Создание ")
+                .replacingOccurrences(of: "PATCH /", with: "Обновление ")
+            return RemotePlanStep(id: "legacy_\(idx)", title: cleaned, status: "done")
+        }
+    }
+
+    @ViewBuilder
+    private func planAndTransparencyDisclosure(for message: ChatMessage) -> some View {
+        let displayPlan = planStepsForDisplay(message)
+        let hasTraceDetails = message.trace.map {
+            !$0.facts.isEmpty || !$0.assumptions.isEmpty || !$0.gaps.isEmpty || !$0.apiCalls.isEmpty || !$0.decisionReason.isEmpty
+        } ?? false
+
+        if !displayPlan.isEmpty || hasTraceDetails {
+            let isExpanded = expandedPlanIds.contains(message.id)
+            let hasError = displayPlan.contains(where: { $0.status == "error" })
+            let hasWarning = displayPlan.contains(where: { $0.status == "warning" })
+            let headerTitle = message.planTitle ?? "Ход рассуждений и план"
+            let stepCountText = displayPlan.isEmpty ? "Источники" : "\(displayPlan.count) \(pluralSteps(displayPlan.count))"
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        if isExpanded {
+                            expandedPlanIds.remove(message.id)
+                        } else {
+                            expandedPlanIds.insert(message.id)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: hasError ? "exclamationmark.circle.fill" : (hasWarning ? "exclamationmark.triangle.fill" : "checklist"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(hasError ? .red : (hasWarning ? .orange : Theme.navy))
+
+                        Text(headerTitle)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text("· \(stepCountText)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(.secondarySystemBackground).opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !displayPlan.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("ПЛАН ВЫПОЛНЕНИЯ")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                ForEach(displayPlan) { step in
+                                    planStepRow(step)
+                                }
+                            }
+                        }
+
+                        if let trace = message.trace {
+                            if !trace.facts.isEmpty {
+                                transparencySection(
+                                    title: "ФАКТЫ (ДАННЫЕ API)",
+                                    items: trace.facts,
+                                    color: .green
+                                )
+                            }
+                            if !trace.assumptions.isEmpty {
+                                transparencySection(
+                                    title: "ДОПУЩЕНИЯ",
+                                    items: trace.assumptions,
+                                    color: .orange
+                                )
+                            }
+                            if !trace.gaps.isEmpty {
+                                transparencySection(
+                                    title: "ПРОБЕЛЫ И ОГРАНИЧЕНИЯ",
+                                    items: trace.gaps,
+                                    color: .red
+                                )
+                            }
+                            if !trace.decisionReason.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("ЛОГИКА ВЫВОДА")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                    Text(trace.decisionReason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            if !trace.apiCalls.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("ВЫЗОВЫ БАНКОВСКОГО API (\(trace.apiCalls.count))")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(trace.apiCalls, id: \.step) { call in
+                                        HStack(spacing: 6) {
+                                            Text("\(call.method)")
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(call.statusCode >= 400 ? .red : Theme.navy)
+                                            Text(call.path)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Text("HTTP \(call.statusCode)")
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(call.statusCode >= 400 ? .red : .green)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(.secondarySystemBackground).opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+    }
+
+    private func transparencySection(title: String, items: [String], color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(color)
+            ForEach(items.indices, id: \.self) { idx in
+                HStack(alignment: .top, spacing: 5) {
+                    Circle()
+                        .fill(color.opacity(0.85))
+                        .frame(width: 4, height: 4)
+                        .padding(.top, 5)
+                    Text(items[idx])
+                        .font(.caption2)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func pluralSteps(_ count: Int) -> String {
+        let mod10 = count % 10
+        let mod100 = count % 100
+        if mod10 == 1 && mod100 != 11 { return "шаг" }
+        if (2...4).contains(mod10) && !(12...14).contains(mod100) { return "шага" }
+        return "шагов"
     }
 
     @ViewBuilder
@@ -1533,16 +2210,7 @@ struct AgentChatView: View {
                 .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    if !message.steps.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: "bolt.fill")
-                                .font(.caption2)
-                            Text(message.steps.joined(separator: " → "))
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(2)
-                        }
-                        .foregroundStyle(Theme.accent)
-                    }
+                    planAndTransparencyDisclosure(for: message)
 
                     Text(message.text)
                         .font(.subheadline)
@@ -1550,7 +2218,55 @@ struct AgentChatView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     if let draft = message.draft {
-                        draftCard(draft, messageID: message.id)
+                        Button {
+                            store.presentedRun = .payment(message.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: draft.status == .confirmed ? "checkmark.seal.fill" : (draft.status == .cancelled ? "xmark.circle" : "doc.text.magnifyingglass"))
+                                Text(draft.status == .confirmed ? "Платёж принят банком · реквизиты" : (draft.status == .cancelled ? "Черновик отменён" : "Проверить и подтвердить платёж"))
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(draft.status == .confirmed ? Color.green.opacity(0.14) : (draft.status == .cancelled ? Color(.secondarySystemBackground) : Theme.navy), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(draft.status == .confirmed ? .green : (draft.status == .cancelled ? .secondary : .white))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if !(message.templates ?? []).isEmpty {
+                        Button {
+                            store.presentedRun = .documents(message.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.on.doc")
+                                Text("Открыть заполненные заявления (\((message.templates ?? []).count))")
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Theme.navy.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(Theme.navy)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let repeatPrompt = message.repeatPrompt, message.draft == nil {
+                        Button {
+                            Task { await store.send(repeatPrompt, bank: bank) }
+                        } label: {
+                            Label("Повторить этот платёж", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
                     }
 
                     if let footnote = message.footnote {
@@ -1612,6 +2328,12 @@ struct AgentChatView: View {
                 if let destination = draft.entry.destination {
                     draftRow("Счёт получателя", destination, monospaced: true)
                 }
+                if let bankName = draft.entry.details["Банк получателя"] {
+                    draftRow("Банк получателя", bankName)
+                }
+                if !draft.counterpartyBic.isEmpty {
+                    draftRow("БИК", draft.counterpartyBic, monospaced: true)
+                }
                 draftRow("Назначение", draft.entry.purpose)
             }
             .padding(10)
@@ -1669,7 +2391,8 @@ struct AgentChatView: View {
 
             case .smsSent:
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Код отправлен на \(draft.maskedPhone). Введите 6-значный SMS-код:")
+                    Text(draft.localDemoOtp.map { "Тестовый код: \($0)" }
+                         ?? "SMS передано шлюзу на \(draft.maskedPhone). Введите код из телефона.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

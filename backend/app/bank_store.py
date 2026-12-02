@@ -7,14 +7,14 @@ import decimal
 import hashlib
 import json
 import pathlib
-import random
+import secrets
 import re
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from .schemas import FaultConfig
+from .schemas import FaultConfig, TemplateDraft
 
 SEED_PATH = pathlib.Path(__file__).resolve().parent.parent / "data" / "seed_data.json"
 IBAN_RE = re.compile(r"^BY\d{2}[A-Z0-9]{4}\d{4}[A-Z0-9]{16}$")
@@ -50,6 +50,7 @@ class OtpRecord:
     code: str
     expires_at: float
     masked_phone: str
+    attempts_left: int = 5
 
 
 @dataclass
@@ -72,6 +73,7 @@ class BankStore:
         self.documents: dict[int, list[dict[str, Any]]] = {}
         self.idempotency: dict[str, IdempotencyRecord] = {}
         self.otp_codes: dict[int, OtpRecord] = {}
+        self.template_drafts: dict[tuple[int, str, str], TemplateDraft] = {}
         self._next_doc_id = 20096000
         self._next_doc_num = 2026500
         self.reset()
@@ -90,6 +92,7 @@ class BankStore:
             }
             self.idempotency.clear()
             self.otp_codes.clear()
+            self.template_drafts.clear()
             max_id = max(
                 (int(d["id"]) for docs in self.documents.values() for d in docs),
                 default=20095999,
@@ -341,7 +344,7 @@ class BankStore:
                     raise BankApiError(
                         422, "Unprocessable Entity", f"Некорректный формат суммы: {amt_raw}"
                     ) from exc
-                if amt_dec <= 0:
+                if not amt_dec.is_finite() or amt_dec <= 0:
                     raise BankApiError(
                         422, "Unprocessable Entity", "Сумма платежа должна быть строго больше 0"
                     )
@@ -364,6 +367,8 @@ class BankStore:
                     f"Счёт списания {cust_acc} не принадлежит клиенту {client_id}",
                 )
 
+            if attributes:
+                self.otp_codes.pop(document_id, None)
             doc["attributes"] = [{"enumName": k, "value": v} for k, v in attr_dict.items()]
             if is_favorite is not None:
                 doc["isFavorite"] = is_favorite
@@ -392,11 +397,11 @@ class BankStore:
     @staticmethod
     def _mask_phone(phone: str) -> str:
         digits = "".join(ch for ch in phone if ch.isdigit())
-        if len(digits) >= 12:
+        if digits.startswith("375") and len(digits) == 12:
             return f"+{digits[:3]} ({digits[3:5]}) ***-{digits[-4:-2]}-{digits[-2:]}"
-        return "+375 (**) ***-**-**"
+        return f"*** {digits[-4:]}" if len(digits) >= 8 else "****"
 
-    def request_sms_otp(self, client_id: int, document_id: int) -> OtpRecord:
+    def request_sms_otp(self, client_id: int, document_id: int, *, phone: str | None = None, reject_active: bool = False) -> OtpRecord:
         self.check_fault("sign")
         with self._lock:
             client = self.clients.get(client_id)
@@ -414,8 +419,11 @@ class BankStore:
                     "Conflict",
                     f"Запрос SMS невозможен: документ id={document_id} имеет статус '{doc['status']['name']}'",
                 )
-            code = f"{random.randint(100000, 999999)}"
-            phone = client.get("contacts", {}).get("chiefPhone", "375290000000")
+            active = self.otp_codes.get(document_id)
+            if reject_active and active and time.time() < active.expires_at:
+                raise BankApiError(409, "Conflict", "Код уже запрошен. Используйте текущий код или дождитесь истечения срока.")
+            code = f"{secrets.randbelow(900000) + 100000}"
+            phone = phone or client.get("contacts", {}).get("chiefPhone", "375290000000")
             rec = OtpRecord(
                 code=code,
                 expires_at=time.time() + 300.0,
@@ -423,6 +431,33 @@ class BankStore:
             )
             self.otp_codes[document_id] = rec
             return rec
+
+    def revoke_sms(self, document_id: int, issued: OtpRecord | None = None) -> None:
+        with self._lock:
+            if issued is None or self.otp_codes.get(document_id) is issued:
+                self.otp_codes.pop(document_id, None)
+
+    def cancel_draft(self, client_id: int, document_id: int) -> bool:
+        with self._lock:
+            doc = next((item for item in self.documents.get(client_id, []) if item["id"] == document_id), None)
+            if not doc or doc["status"]["id"] not in (17001, 17010):
+                return False
+            self.otp_codes.pop(document_id, None)
+            doc["status"] = {"id": 17060, "name": "Отменён", "businessDescription": "Черновик отозван клиентом."}
+            return True
+
+    def save_template_draft(self, client_id: int, session_id: str, draft: TemplateDraft) -> TemplateDraft:
+        with self._lock:
+            key = (client_id, session_id, draft.templateId)
+            if previous := self.template_drafts.get(key):
+                draft.id = previous.id
+            self.template_drafts[key] = draft
+            return draft
+
+    def list_template_drafts(self, client_id: int, session_id: str) -> list[TemplateDraft]:
+        with self._lock:
+            return [draft.model_copy(deep=True) for (cid, sid, _), draft in self.template_drafts.items()
+                    if cid == client_id and sid == session_id]
 
     def sign_document(
         self,
@@ -461,7 +496,10 @@ class BankStore:
                         "Unprocessable Entity",
                         "Одноразовый SMS-код не запрашивался или истёк срок его действия.",
                     )
-                if signature.strip() != otp.code:
+                if not secrets.compare_digest(signature.strip().encode(), otp.code.encode()):
+                    otp.attempts_left -= 1
+                    if otp.attempts_left == 0:
+                        self.otp_codes.pop(document_id, None)
                     raise BankApiError(
                         422,
                         "Unprocessable Entity",

@@ -1,15 +1,20 @@
 """Agent, SMS Confirmation, Whisper STT, Audit Log, and Jury Fault Injection routers."""
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 import uuid
 from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 
 from .agent_orchestrator import DEMO_JWT, AgentOrchestrator
 from .audit import AuditLogger
 from .bank_store import BankStore
+from .progress import event_receiver
 from .schemas import (
     AgentCancelRequest,
     AgentChatRequest,
@@ -17,10 +22,13 @@ from .schemas import (
     AgentConfirmSmsRequest,
     AgentConfirmSmsResponse,
     AgentSmsRequest,
+    ApiCallTrace,
+    ExecutionTrace,
     AuditEntry,
     DocumentStatus,
     FaultConfig,
     LlmConfigUpdateRequest,
+    PlanStep,
     RequestSmsResponse,
 )
 from .speech import SpeechTranscriber
@@ -35,6 +43,27 @@ def create_agent_and_demo_router(
 ) -> APIRouter:
     router = APIRouter(tags=["AI Agent & Jury Controls"])
 
+    @router.get("/api/agent/workspace")
+    def agent_workspace(clientId: int, sessionId: str) -> dict:
+        profile = store.get_client(clientId)
+        documents = []
+        for doc in store.list_documents(clientId, limit=30):
+            fields = {a["enumName"]: a["value"] or "" for a in doc["attributes"]}
+            documents.append({
+                "id": doc["id"], "status": doc["status"]["name"],
+                "name": fields.get("COMMON_COLUMNS_CONTRAGENT") or "Платёжное поручение",
+                "amount": fields.get("COMMON_COLUMNS_AMOUNT", ""),
+                "date": fields.get("COMMON_COLUMNS_DOC_DATE", ""),
+                "purpose": fields.get("PAYMENT_PURPOSE", ""),
+            })
+        return {
+            "name": profile["name"],
+            "accounts": [store.get_balance(number) for number in profile.get("accounts", [])],
+            "documents": documents,
+            "counterparties": store.list_counterparties(clientId),
+            "templates": store.list_template_drafts(clientId, sessionId),
+        }
+
     @router.post("/api/agent/chat", response_model=AgentChatResponse)
     async def agent_chat(body: AgentChatRequest) -> AgentChatResponse:
         return await orchestrator.handle_chat(
@@ -44,8 +73,44 @@ def create_agent_and_demo_router(
             preferred_account=body.preferredAccount,
         )
 
+    @router.post("/api/agent/chat/stream")
+    async def stream_chat(body: AgentChatRequest) -> StreamingResponse:
+        async def events():
+            queue: asyncio.Queue[dict] = asyncio.Queue()
+
+            async def run() -> None:
+                token = event_receiver.set(lambda payload: queue.put_nowait(payload))
+                try:
+                    result = await agent_chat(body)
+                    queue.put_nowait({"type": "result", "response": result.model_dump()})
+                except Exception:
+                    logging.getLogger(__name__).exception("Agent run failed")
+                    queue.put_nowait({"type": "error", "label": "Не удалось выполнить сценарий. Проверьте сервер."})
+                finally:
+                    event_receiver.reset(token)
+
+            task = asyncio.create_task(run())
+            try:
+                while True:
+                    event = await queue.get()
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+                    if event["type"] not in ("plan", "step"):
+                        break
+            finally:
+                task.cancel()
+
+        return StreamingResponse(events(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    def require_pending(body: AgentSmsRequest | AgentConfirmSmsRequest | AgentCancelRequest, statuses: tuple[str, ...]):
+        ctx = orchestrator.get_session(body.sessionId, body.clientId)
+        if not ctx.pending_draft or ctx.pending_draft.documentId != body.documentId or ctx.pending_draft.status not in statuses:
+            raise HTTPException(status_code=409, detail="Платёжный черновик не ожидает этого действия в текущем чате.")
+        return ctx
+
     @router.post("/api/agent/request-sms", response_model=RequestSmsResponse)
     async def agent_request_sms(body: AgentSmsRequest) -> RequestSmsResponse:
+        ctx = require_pending(body, ("waiting", "sms_sent"))
         req_id = str(uuid.uuid4())
         transport = httpx.ASGITransport(app=asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
@@ -61,16 +126,19 @@ def create_agent_and_demo_router(
             detail = resp.json().get("message", "Не удалось запросить SMS-код")
             raise HTTPException(status_code=resp.status_code, detail=detail)
 
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "sms_sent"
+        else:
+            store.revoke_sms(body.documentId)
+            raise HTTPException(status_code=409, detail="Подтверждение платежа отменено.")
         return RequestSmsResponse(**resp.json())
 
     @router.post("/api/agent/confirm-sms", response_model=AgentConfirmSmsResponse)
     async def agent_confirm_sms(body: AgentConfirmSmsRequest) -> AgentConfirmSmsResponse:
+        ctx = require_pending(body, ("sms_sent",))
         audit.log(
-            "USER_CONFIRMED",
-            f"Пользователь ввёл SMS-код и подтвердил отправку документа #{body.documentId}",
+            "USER_SUBMITTED_OTP",
+            f"Отправлена попытка проверки кода для документа #{body.documentId}",
             session_id=body.sessionId,
             client_id=body.clientId,
             details={"documentId": body.documentId, "signType": "OTP_SMS"},
@@ -99,49 +167,81 @@ def create_agent_and_demo_router(
                 detail = sign_resp.json().get("message", "Ошибка проверки SMS-кода или подписания")
                 raise HTTPException(status_code=sign_resp.status_code, detail=detail)
 
+            audit.log("USER_CONFIRMED", f"Подтверждён документ #{body.documentId}",
+                      session_id=body.sessionId, client_id=body.clientId,
+                      details={"documentId": body.documentId, "signType": "OTP_SMS"})
             signed_doc = sign_resp.json()
             attrs = {a["enumName"]: a["value"] for a in signed_doc.get("attributes", [])}
             acc_num = attrs.get("COMMON_COLUMNS_CUSTOMER_ACCOUNT", "")
             amount = attrs.get("COMMON_COLUMNS_AMOUNT", "0.00")
             cp_name = attrs.get("COMMON_COLUMNS_CONTRAGENT", "")
 
+            balance_request_id = str(uuid.uuid4())
             bal_resp = await client.get(
                 f"/api/v1/accounts/{acc_num}/balance",
                 headers={
                     "Authorization": DEMO_JWT,
-                    "X-Request-ID": str(uuid.uuid4()),
+                    "X-Request-ID": balance_request_id,
                     "X-Session-ID": body.sessionId,
                 },
             )
-            updated_balance = bal_resp.json().get("balance", "0.00") if bal_resp.status_code == 200 else "0.00"
+            updated_balance = bal_resp.json().get("balance") if bal_resp.status_code == 200 else None
 
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "confirmed"
             ctx.pending_draft = None
 
         status_obj = DocumentStatus(**signed_doc["status"])
+        balance_note = (f"Остаток по данным банка: {updated_balance} BYN."
+                        if updated_balance is not None else "Платёж принят в симуляторе. Остаток сейчас недоступен, проверьте его позже в разделе «Счета».")
+        sign_path = f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/sign"
+        balance_path = f"/api/v1/accounts/{acc_num}/balance"
+        ctx.last_trace = ExecutionTrace(
+            intent="payment_confirmed", engine="bank-api",
+            facts=[f"Документ #{body.documentId}, {cp_name}, {amount} BYN. Статус API: «{status_obj.name}»."] +
+                  ([balance_note] if updated_balance is not None else []),
+            gaps=[balance_note] if updated_balance is None else [],
+            decisionReason="Банк принял платёж в симуляторе после проверки одноразового кода.",
+            apiCalls=[
+                ApiCallTrace(step=1, method="POST", path=sign_path, requestId=req_id, statusCode=200,
+                             durationMs=sign_resp.elapsed.total_seconds() * 1000, summary=f"POST /sign → HTTP 200"),
+                ApiCallTrace(step=2, method="GET", path=balance_path, requestId=balance_request_id, statusCode=bal_resp.status_code,
+                             durationMs=bal_resp.elapsed.total_seconds() * 1000, summary=f"GET /balance → HTTP {bal_resp.status_code}"),
+            ],
+        )
+        confirm_plan = [
+            PlanStep(id="otp", title="Проверил одноразовый SMS-код", detail=f"Документ #{body.documentId} подписан", status="done"),
+            PlanStep(id="abs", title="Передал платёж в банк", detail=f"Статус «{status_obj.name}»", status="done"),
+            PlanStep(
+                id="bal",
+                title="Обновил остаток по счёту",
+                detail=f"{updated_balance} BYN" if updated_balance is not None else "Остаток временно недоступен",
+                status="done" if updated_balance is not None else "warning",
+            ),
+        ]
         return AgentConfirmSmsResponse(
             sessionId=body.sessionId,
             documentId=body.documentId,
             status=status_obj,
-            updatedBalance=updated_balance,
+            updatedBalance=updated_balance if updated_balance is not None else "—",
             accountNumber=acc_num,
             reply=(
-                f"Документ **#{body.documentId}** ({cp_name}, {amount} BYN) успешно подписан SMS-кодом и переведён в статус "
-                f"**«{status_obj.name}»**.\n\n"
-                f"• Актуальный остаток на счёте `{acc_num}`: **{updated_balance} BYN**\n"
-                "• Примечание СДБО: «Принят банком» означает приём в АБС и формирование сообщения ISO 20022 MX `pain.001` для системы BISS (зачисление получателю происходит после межбанковского расчёта)."
+                f"Документ #{body.documentId} ({cp_name}, {amount} BYN) подтверждён SMS-кодом. "
+                f"Статус в банке: «{status_obj.name}» (принят АБС в обработку, не мгновенное зачисление).\n\n{balance_note}"
             ),
-            steps=["USER_CONFIRMED", f"POST /documents/{body.documentId}/sign (OTP_SMS)", "GET /balance"],
+            planTitle="Подтверждение и отправка платежа",
+            plan=confirm_plan,
+            steps=[f"{s.title}: {s.detail}" if s.detail else s.title for s in confirm_plan],
+            trace=ctx.last_trace,
         )
 
     @router.post("/api/agent/cancel")
     async def agent_cancel_draft(body: AgentCancelRequest) -> dict[str, Any]:
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
-        if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
-            ctx.pending_draft.status = "cancelled"
-            ctx.pending_draft = None
+        ctx = require_pending(body, ("waiting", "sms_sent"))
+        if not store.cancel_draft(body.clientId, body.documentId):
+            raise HTTPException(status_code=409, detail="Статус изменился. Проверьте документ в списке.")
+        ctx.pending_draft.status = "cancelled"
+        ctx.pending_draft = None
 
         audit.log(
             "USER_CANCELLED",

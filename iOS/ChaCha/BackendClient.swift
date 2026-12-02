@@ -83,13 +83,46 @@ struct RemoteAgentDraftCard: Codable {
     var status: String
 }
 
+struct RemoteTemplateField: Codable {
+    var label: String
+    var value: String?
+}
+
+struct RemoteTemplateDraft: Codable, Identifiable {
+    var id: String
+    var title: String
+    var fields: [RemoteTemplateField]
+}
+
+struct RemotePlanStep: Codable, Identifiable, Equatable {
+    var id: String
+    var title: String
+    var detail: String? = nil
+    var status: String = "done"
+}
+
+private struct RemoteAgentEvent: Decodable {
+    let type: String
+    let title: String?
+    let steps: [RemotePlanStep]?
+    let stepId: String?
+    let label: String?
+    let detail: String?
+    let status: String?
+    let response: RemoteAgentChatResponse?
+}
+
 struct RemoteAgentChatResponse: Codable {
     var sessionId: String
     var clientId: Int
     var reply: String
+    var planTitle: String?
+    var plan: [RemotePlanStep]?
     var steps: [String]
     var footnote: String?
     var draft: RemoteAgentDraftCard?
+    var repeatPrompt: String?
+    var templateDrafts: [RemoteTemplateDraft]?
     var trace: RemoteExecutionTrace
     var tag: String
     var tagStyle: String
@@ -98,7 +131,7 @@ struct RemoteAgentChatResponse: Codable {
 struct RemoteSmsResponse: Codable {
     var documentId: Int
     var maskedPhone: String
-    var demoSmsCode: String
+    var demoSmsCode: String?
     var expiresInSec: Int
     var message: String
 }
@@ -118,7 +151,10 @@ struct RemoteConfirmSmsResponse: Codable {
     var updatedBalance: String
     var accountNumber: String
     var reply: String
+    var planTitle: String?
+    var plan: [RemotePlanStep]?
     var steps: [String]
+    var trace: RemoteExecutionTrace?
 }
 
 struct RemoteAuditEntry: Codable, Identifiable {
@@ -294,11 +330,13 @@ final class BackendClient {
         sessionId: String,
         clientId: Int,
         message: String,
-        preferredAccount: String?
+        preferredAccount: String?,
+        onPlan: @MainActor (String, [RemotePlanStep]) -> Void,
+        onStep: @MainActor (RemotePlanStep) -> Void
     ) async throws -> RemoteAgentChatResponse {
-        var req = URLRequest(url: try makeURL("/api/agent/chat"))
+        var req = URLRequest(url: try makeURL("/api/agent/chat/stream"))
         req.httpMethod = "POST"
-        req.timeoutInterval = 35.0
+        req.timeoutInterval = 90.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let payload: [String: Any?] = [
             "sessionId": sessionId,
@@ -307,12 +345,32 @@ final class BackendClient {
             "preferredAccount": preferredAccount,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload.compactMapValues { $0 })
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else { throw BackendError.invalidURL }
-        if http.statusCode != 200 {
-            throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
+        guard http.statusCode == 200 else {
+            throw BackendError.serverError(http.statusCode, "Сервер не принял запрос агента")
         }
-        return try JSONDecoder().decode(RemoteAgentChatResponse.self, from: data)
+        let decoder = JSONDecoder()
+        for try await line in bytes.lines where !line.isEmpty {
+            let event = try decoder.decode(RemoteAgentEvent.self, from: Data(line.utf8))
+            if event.type == "plan", let steps = event.steps {
+                await onPlan(event.title ?? "План выполнения", steps)
+            }
+            if event.type == "step", let label = event.label {
+                let step = RemotePlanStep(
+                    id: event.stepId ?? UUID().uuidString,
+                    title: label,
+                    detail: event.detail,
+                    status: event.status ?? "running"
+                )
+                await onStep(step)
+            }
+            if event.type == "result", let response = event.response { return response }
+            if event.type == "error" {
+                throw BackendError.serverError(500, event.label ?? "Ошибка сценария")
+            }
+        }
+        throw BackendError.serverError(502, "Соединение прервалось до результата")
     }
 
     func requestSms(sessionId: String, clientId: Int, documentId: Int) async throws -> RemoteSmsResponse {

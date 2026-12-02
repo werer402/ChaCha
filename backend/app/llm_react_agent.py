@@ -8,8 +8,20 @@ import re
 from typing import Any
 
 from .audit import AuditLogger
+from .input_validation import user_explicitly_requested_payment
 from .llm_config import LlmConfigStore
+from .progress import PlanTracker
 from .schemas import AgentChatResponse, AgentDraftCard, ExecutionTrace
+
+TOOL_HUMAN_TITLES = {
+    "get_client_profile": "Загружаю профиль организации и список счетов",
+    "get_account_balance": "Проверяю актуальный остаток на счёте",
+    "list_counterparties": "Сверяю справочник контрагентов",
+    "search_documents": "Ищу платёжные документы по истории",
+    "create_payment_draft": "Формирую черновик платежа на подпись",
+}
+
+FORBIDDEN_TOOLS = {"sign_document", "request_sms", "cancel_draft", "transfer_money", "send_payment"}
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -133,6 +145,8 @@ async def run_claude_react_turn(
     messages.append({"role": "user", "content": user_message})
 
     created_draft: AgentDraftCard | None = None
+    plan = PlanTracker("План анализа и выполнения", [("analyze", "Анализирую запрос и составляю план")])
+    plan.start("analyze")
 
     for step_idx in range(max_steps):
         raw_llm = await llm_config.chat_completion(messages)
@@ -152,17 +166,24 @@ async def run_claude_react_turn(
         msg_type = parsed.get("type")
 
         if msg_type == "tool_call":
+            if step_idx == 0:
+                plan.done("analyze", "Определил шаги через банковское API")
             tool_name = str(parsed.get("tool", "")).strip()
             tool_args = parsed.get("args") or {}
             if not isinstance(tool_args, dict):
                 tool_args = {}
+            thought = str(parsed.get("thought") or "").strip()
+
+            step_key = f"step_{step_idx + 1}"
+            human_title = thought if (thought and len(thought) <= 72) else TOOL_HUMAN_TITLES.get(tool_name, f"Выполняю шаг: {tool_name}")
+            plan.start(step_key, title=human_title)
 
             audit.log(
                 "LLM_TOOL_CALL",
                 f"{llm_config.model} → {tool_name}({json.dumps(tool_args, ensure_ascii=False)[:120]})",
                 session_id=ctx.session_id,
                 client_id=ctx.client_id,
-                details={"model": llm_config.model, "tool": tool_name, "args": tool_args, "thought": parsed.get("thought")},
+                details={"model": llm_config.model, "tool": tool_name, "args": tool_args, "thought": thought},
             )
 
             obs, draft_maybe = await _execute_react_tool(
@@ -171,7 +192,24 @@ async def run_claude_react_turn(
                 bank=bank_client,
                 client_id=ctx.client_id,
                 preferred_account=preferred_account,
+                user_message=user_message,
+                audit=audit,
+                session_id=ctx.session_id,
             )
+            obs_status = int(obs.get("statusCode", 200))
+            if obs_status >= 500:
+                plan.fail(step_key, f"Ошибка банковского API (HTTP {obs_status})")
+            elif obs_status >= 400:
+                plan.warn(step_key, str(obs.get("error") or f"Отклонено ({obs_status})")[:72])
+            elif draft_maybe is not None:
+                plan.done(step_key, f"Черновик #{draft_maybe.documentId} · ожидает SMS")
+            elif tool_name == "search_documents":
+                plan.done(step_key, f"Найдено документов: {obs.get('count', 0)}")
+            elif tool_name == "get_account_balance" and isinstance(obs.get("data"), dict):
+                plan.done(step_key, f"Остаток: {obs['data'].get('balance', '—')} BYN")
+            else:
+                plan.done(step_key, "Данные получены из банка")
+
             if draft_maybe is not None:
                 created_draft = draft_maybe
                 ctx.pending_draft = draft_maybe
@@ -186,6 +224,13 @@ async def run_claude_react_turn(
             continue
 
         if msg_type == "final":
+            if step_idx == 0:
+                plan.done("analyze", "Сформировал ответ")
+            if created_draft is not None:
+                plan.warn("confirm", "Ожидает вашего подтверждения SMS-кодом", title="Подтверждение операции клиентом")
+            else:
+                plan.done("summary", "Подготовил итог с фактами и допущениями", title="Формирую итоговый ответ")
+
             trace.intent = str(parsed.get("intent") or "general_help")
             trace.engine = f"openai-compatible ({llm_config.model})"
             trace.facts = [str(x) for x in (parsed.get("facts") or [])]
@@ -197,7 +242,6 @@ async def run_claude_react_turn(
             if tag_style not in ("info", "warning", "success", "neutral"):
                 tag_style = "warning" if created_draft else "info"
 
-            steps_labels = [c.summary for c in trace.apiCalls] or [f"LLM ({llm_config.model})"]
             reply_text = str(parsed.get("reply") or "").strip()
             if not reply_text:
                 return None
@@ -219,7 +263,9 @@ async def run_claude_react_turn(
                 sessionId=ctx.session_id,
                 clientId=ctx.client_id,
                 reply=reply_text,
-                steps=steps_labels,
+                planTitle=plan.title,
+                plan=plan.to_plan_steps(),
+                steps=plan.to_step_labels(),
                 footnote=parsed.get("footnote"),
                 draft=created_draft,
                 trace=trace,
@@ -237,7 +283,23 @@ async def _execute_react_tool(
     bank: Any,
     client_id: int,
     preferred_account: str | None,
+    user_message: str,
+    audit: AuditLogger,
+    session_id: str,
 ) -> tuple[dict[str, Any], AgentDraftCard | None]:
+    if tool_name in FORBIDDEN_TOOLS:
+        audit.log(
+            "SECURITY_GUARDRAIL_BLOCKED",
+            f"Заблокирована попытка LLM вызвать запрещённый инструмент {tool_name}",
+            session_id=session_id,
+            client_id=client_id,
+            details={"tool": tool_name, "args": args},
+        )
+        return {
+            "statusCode": 403,
+            "error": "SECURITY_GUARDRAIL_BLOCKED: модель не имеет права подписывать, отправлять или отменять операции без подтверждения клиента.",
+        }, None
+
     if tool_name == "get_client_profile":
         code, data, req_id = await bank.request("GET", f"/api/v1/clients/{client_id}")
         return {"statusCode": code, "requestId": req_id, "data": data}, None
@@ -281,16 +343,30 @@ async def _execute_react_tool(
         return {"statusCode": code, "requestId": req_id, "error": data}, None
 
     if tool_name == "create_payment_draft":
-        # Hard Python Guardrail before touching POST /documents
+        # Hard Security Guardrail #1: LLM may NEVER create a payment draft unless the user explicitly requested a payment/repeat
+        if not user_explicitly_requested_payment(user_message):
+            audit.log(
+                "SECURITY_GUARDRAIL_BLOCKED",
+                "Заблокировано создание черновика моделью без явного запроса платежа от пользователя",
+                session_id=session_id,
+                client_id=client_id,
+                details={"userMessage": user_message[:120], "args": args},
+            )
+            return {
+                "statusCode": 403,
+                "error": "SECURITY_GUARDRAIL_BLOCKED: пользователь не просил создавать или повторять платёж. Действие без разрешения пользователя запрещено.",
+            }, None
+
+        # Hard Security Guardrail #2: Validate positive finite amount with at most 2 decimals
         try:
             amt_dec = decimal.Decimal(str(args.get("amount", "0")).replace(",", ".").strip())
         except Exception:
             return {"statusCode": 422, "error": "Некорректный формат суммы"}, None
 
-        if amt_dec <= 0:
+        if not amt_dec.is_finite() or amt_dec <= 0 or amt_dec > decimal.Decimal("999999999.99") or amt_dec.as_tuple().exponent < -2:
             return {
                 "statusCode": 422,
-                "error": "GUARDRAIL_BLOCKED: сумма платежа должна быть строго больше 0.00 BYN",
+                "error": "GUARDRAIL_BLOCKED: сумма платежа должна быть строго больше 0.00 BYN (до 2 знаков после запятой)",
             }, None
 
         cust_acc = str(args.get("customer_account") or preferred_account or "").strip()
@@ -307,12 +383,40 @@ async def _execute_react_tool(
                 "error": "GUARDRAIL_BLOCKED: для черновика обязательны customer_account, counterparty_name, counterparty_unp, counterparty_account и purpose.",
             }, None
 
-        # 1. Check balance first
+        # Hard Security Guardrail #3: Verify counterparty exists in client's verified directory (prevents IBAN spoofing!)
+        cp_code, cp_list, _ = await bank.request("GET", f"/api/v1/clients/{client_id}/counterparties")
+        if cp_code == 200 and isinstance(cp_list, list):
+            verified = next(
+                (p for p in cp_list if p.get("unp") == cp_unp and p.get("account") == cp_acc),
+                None,
+            )
+            if verified is None:
+                audit.log(
+                    "SECURITY_GUARDRAIL_BLOCKED",
+                    f"Отклонён черновик с неверифицированными реквизитами получателя ({cp_name}, УНП {cp_unp})",
+                    session_id=session_id,
+                    client_id=client_id,
+                    details={"cp_name": cp_name, "cp_unp": cp_unp, "cp_acc": cp_acc},
+                )
+                return {
+                    "statusCode": 422,
+                    "error": "SECURITY_GUARDRAIL_BLOCKED: получатель с указанными УНП и IBAN не найден в справочнике контрагентов клиента.",
+                }, None
+            cp_name = verified["name"]
+            cp_bank = verified.get("bank", cp_bank)
+            cp_bic = verified.get("bic", cp_bic)
+
+        # 1. Check balance first & block overdraft
         b_code, b_data, _ = await bank.request("GET", f"/api/v1/accounts/{cust_acc}/balance")
-        if b_code >= 500:
+        if b_code != 200:
             return {"statusCode": b_code, "error": b_data}, None
-        avail_str = str(b_data.get("balance", "0.00")) if b_code == 200 else "0.00"
+        avail_str = str(b_data.get("balance", "0.00"))
         avail_dec = decimal.Decimal(avail_str)
+        if avail_dec < amt_dec:
+            return {
+                "statusCode": 422,
+                "error": f"GUARDRAIL_BLOCKED: недостаточно средств на счёте {cust_acc} (доступно {avail_str} BYN, требуется {amt_dec:.2f} BYN).",
+            }, None
 
         # 2. POST /documents -> 201
         c_code, c_body, _ = await bank.request(
@@ -371,7 +475,6 @@ async def _execute_react_tool(
             "documentId": doc_id,
             "status": p_body.get("status"),
             "availableBalanceOnAccount": avail_str,
-            "insufficientFundsWarning": avail_dec < amt_dec,
             "note": "Черновик создан (17010 Готов к подписанию). Отправка заблокирована до ввода клиентом одноразового SMS-кода.",
         }, draft_card
 

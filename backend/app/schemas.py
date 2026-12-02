@@ -78,7 +78,7 @@ class SignDocumentRequest(BaseModel):
 class RequestSmsResponse(BaseModel):
     documentId: int
     maskedPhone: str
-    demoSmsCode: str
+    demoSmsCode: str | None = None
     expiresInSec: int = 300
     message: str
 
@@ -120,10 +120,30 @@ class AgentDraftCard(BaseModel):
     status: Literal["waiting", "sms_sent", "confirmed", "cancelled"] = "waiting"
 
 
+class TemplateField(BaseModel):
+    label: str
+    value: str | None = None
+
+
+class TemplateDraft(BaseModel):
+    id: str
+    templateId: str
+    title: str
+    fields: list[TemplateField]
+    status: Literal["draft"] = "draft"
+
+
+class PlanStep(BaseModel):
+    id: str
+    title: str
+    detail: str | None = None
+    status: Literal["pending", "running", "done", "warning", "error"] = "done"
+
+
 class AgentChatRequest(BaseModel):
     sessionId: str
     clientId: int
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
     preferredAccount: str | None = None
 
 
@@ -131,9 +151,13 @@ class AgentChatResponse(BaseModel):
     sessionId: str
     clientId: int
     reply: str
+    planTitle: str | None = None
+    plan: list[PlanStep] = Field(default_factory=list)
     steps: list[str] = Field(default_factory=list)
     footnote: str | None = None
     draft: AgentDraftCard | None = None
+    repeatPrompt: str | None = None
+    templateDrafts: list[TemplateDraft] = Field(default_factory=list)
     trace: ExecutionTrace
     tag: str = "Диалог"
     tagStyle: Literal["success", "info", "warning", "neutral"] = "neutral"
@@ -159,7 +183,10 @@ class AgentConfirmSmsResponse(BaseModel):
     updatedBalance: str
     accountNumber: str
     reply: str
+    planTitle: str | None = None
+    plan: list[PlanStep] = Field(default_factory=list)
     steps: list[str]
+    trace: ExecutionTrace | None = None
 
 
 class AgentCancelRequest(BaseModel):

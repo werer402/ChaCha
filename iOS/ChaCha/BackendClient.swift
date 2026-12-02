@@ -21,14 +21,6 @@ struct RemoteOllamaStatus: Codable {
     var ready: Bool
 }
 
-struct RemoteWhisperStatus: Codable {
-    var fasterWhisperInstalled: Bool
-    var model: String
-    var device: String
-    var voiceBridgeConnected: Bool
-    var ready: Bool
-}
-
 struct RemoteLlmSummary: Codable {
     var configured: Bool
     var maskedKey: String
@@ -45,7 +37,6 @@ struct BackendHealthResponse: Codable {
     var faults: RemoteFaultConfig
     var llm: RemoteLlmSummary?
     var ollama: RemoteOllamaStatus
-    var whisper: RemoteWhisperStatus
 }
 
 struct RemoteApiCallTrace: Codable, Identifiable {
@@ -249,7 +240,7 @@ enum BackendError: LocalizedError {
         case .invalidURL:
             return "Некорректный адрес сервера."
         case .financeUnavailable:
-            return "На сервере ноутбука нет этого раздела. Обновите main в папке, из которой запущен ChaCha, и перезапустите сервер."
+            return "На сервере ноутбука нет этого раздела. Обновите main в папке, из которой запущен СберЧад, и перезапустите сервер."
         case .invalidFinanceResponse:
             return "Сервер ответил в неожиданном формате. Проверьте, что в настройках указан адрес FastAPI с портом 8000."
         case .serverError(_, let msg):
@@ -260,7 +251,6 @@ enum BackendError: LocalizedError {
 
 final class BackendClient {
     static let serverURLKey = "ChaCha.iOS.serverURL.v1"
-    static let llmApiKeyKey = "ChaCha.iOS.llmApiKey.localQwen.v2"
     static let llmBaseURLKey = "ChaCha.iOS.llmBaseURL.localQwen.v2"
     static let llmModelKey = "ChaCha.iOS.llmModel.localQwen.v2"
 
@@ -272,11 +262,6 @@ final class BackendClient {
         set {
             UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.serverURLKey)
         }
-    }
-
-    var llmApiKey: String {
-        get { (UserDefaults.standard.string(forKey: Self.llmApiKeyKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
-        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmApiKeyKey) }
     }
 
     var llmBaseURL: String {
@@ -294,8 +279,6 @@ final class BackendClient {
         }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.llmModelKey) }
     }
-
-    var hasDirectLlmKey: Bool { false }
 
     private func makeURL(_ path: String) throws -> URL {
         let address = baseURLString.contains("://") ? baseURLString : "http://" + baseURLString
@@ -565,38 +548,13 @@ final class BackendClient {
         _ = try await URLSession.shared.data(for: req)
     }
 
-    func transcribeAudio(fileURL: URL) async throws -> String {
-        let audioData = try Data(contentsOf: fileURL)
-        let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: try makeURL("/api/agent/transcribe"))
-        req.httpMethod = "POST"
-        req.timeoutInterval = 25.0
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"voice.m4a\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: audio/mp4\r\n\r\n".data(using: .utf8)!)
-        body.append(audioData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        req.httpBody = body
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw BackendError.invalidURL }
-        if http.statusCode != 200 {
-            throw BackendError.serverError(http.statusCode, extractErrorMessage(data, statusCode: http.statusCode))
-        }
-        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (obj?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-
     func pushLlmConfigToBackend() async throws -> RemoteLlmSummary {
         var req = URLRequest(url: try makeURL("/api/demo/llm-config"))
         req.httpMethod = "POST"
         req.timeoutInterval = 8.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "apiKey": llmApiKey,
+            "apiKey": "",
             "baseUrl": llmBaseURL,
             "model": llmModel,
             "temperature": 0.2,
@@ -620,9 +578,5 @@ final class BackendClient {
         }
         let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         return result?["sampleReply"] as? String ?? "Подключено"
-    }
-
-    func directLlmCompletion(messages: [[String: String]], temperature: Double = 0.2, timeout: TimeInterval = 35.0) async throws -> String {
-        throw BackendError.serverError(503, "Модель работает через сервер ноутбука. Проверьте подключение к FastAPI.")
     }
 }

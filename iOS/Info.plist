@@ -10,9 +10,9 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Локальная сеть используется для подключения к защищённому серверу ИИ-агента ChaCha и имитации банковского API.</string>
+	<string>Локальная сеть используется для подключения к защищённому серверу ИИ-агента СберЧад и имитации банковского API.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Микрофон используется для диктовки голосовых запросов ИИ-агенту ChaCha (распознавание через Whisper).</string>
+	<string>Микрофон используется для диктовки голосовых запросов ИИ-агенту СберЧад.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Распознавание речи используется для локальной расшифровки голосовых команд на устройстве.</string>
 </dict>

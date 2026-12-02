@@ -61,7 +61,7 @@ class SmsGateway:
             response = httpx.post(
                 f"https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}/Messages.json",
                 auth=(self.api_key, self.api_secret),
-                data={"From": self.sender, "To": destination, "Body": f"ChaCha: код для черновика #{document_id} — {code}. Действует 5 минут."},
+                data={"From": self.sender, "To": destination, "Body": f"СберЧад: код для черновика #{document_id} — {code}. Действует 5 минут."},
                 timeout=8,
             )
             response.raise_for_status()

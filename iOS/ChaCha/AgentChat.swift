@@ -410,7 +410,9 @@ enum AgentRunSheet: Identifiable {
                     trace: remote.trace,
                     footnote: remote.footnote
                 )
-                if let draftModel, let previous = threads[curIdx].messages.firstIndex(where: { $0.draft?.backendDocumentId == draftModel.backendDocumentId }) {
+                if let draftModel,
+                   remote.trace.intent != "pending_documents",
+                   let previous = threads[curIdx].messages.firstIndex(where: { $0.draft?.backendDocumentId == draftModel.backendDocumentId }) {
                     if draftModel.status == .waiting {
                         threads[curIdx].messages[previous].draft = draftModel
                     }
@@ -769,7 +771,7 @@ enum AgentRunSheet: Identifiable {
             return (
                 ChatMessage(
                     role: .agent,
-                    text: "Здравствуйте! Я ChaCha — ваш помощник по бизнес-банку.\n\nМогу проверить остатки по счетам, найти нужный платёж, подготовить черновик перевода (с вашим подтверждением по SMS) или рассчитать прогноз до конца месяца. С чего начнём?",
+                    text: "Здравствуйте! Я СберЧад — ваш помощник по бизнес-банку.\n\nМогу проверить остатки по счетам, найти нужный платёж, подготовить черновик перевода (с вашим подтверждением по SMS) или рассчитать прогноз до конца месяца. С чего начнём?",
                     planTitle: "Обработка обращения",
                     plan: [RemotePlanStep(id: "greet", title: "Понимаю обращение", detail: "Приветствие — предложил доступные сценарии", status: "done")],
                     steps: ["Понимаю обращение"]
@@ -1298,12 +1300,57 @@ enum AgentRunSheet: Identifiable {
            .replacingOccurrences(of: "`", with: "")
     }
 
+    private static func smartThreadTitle(for prompt: String) -> String {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.range(of: "^(?:привет|здравствуй|добрый|хай|hello|hi|салют|как дела|что ты умеешь)[!?,\\s.]*$", options: .regularExpression) != nil {
+            return "Знакомство"
+        }
+        if lower.contains("на подпис") || lower.contains("подпиши") {
+            return "Документы на подпись"
+        }
+        if lower.contains("зарплат") || lower.contains("ведомост") {
+            return "Зарплатная ведомость"
+        }
+        if lower.contains("хватит") || lower.contains("прогноз") || lower.contains("разрыв") {
+            return "Прогноз остатка"
+        }
+        if lower.contains("график") || lower.contains("динамик") || lower.contains("анализ") || lower.contains("категори") {
+            return "Анализ финансов"
+        }
+        if lower.contains("повтори") || lower.contains("продублир") {
+            return "Повтор платежа"
+        }
+        if lower.contains("перевед") || lower.contains("оплат") || lower.contains("заплат") {
+            return "Новый перевод"
+        }
+        if lower.contains("шаблон") || lower.contains("заявлен") {
+            return "Шаблонные заявления"
+        }
+        if lower.contains("найд") || lower.contains("последн") || lower.contains("истор") {
+            return "Поиск платежей"
+        }
+        if lower.contains("баланс") || lower.contains("остат") {
+            return "Остатки по счетам"
+        }
+        if lower.contains("налог") {
+            return "Расчёт налогов"
+        }
+        let capitalized = trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+        return capitalized.count > 26 ? String(capitalized.prefix(26)) + "…" : capitalized
+    }
+
     private func ensureActiveThread(for firstPrompt: String, clientId: Int) -> Int {
+        let candidateTitle = Self.smartThreadTitle(for: firstPrompt)
         if let id = activeThreadID, let idx = threads.firstIndex(where: { $0.id == id && $0.clientId == clientId }) {
+            let current = threads[idx].title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["знакомство", "привет", "привет!", "здравствуйте", "новый чат"].contains(current),
+               candidateTitle != "Знакомство" {
+                threads[idx].title = candidateTitle
+            }
             return idx
         }
-        let shortTitle = firstPrompt.count > 34 ? String(firstPrompt.prefix(34)) + "…" : firstPrompt
-        let thread = ChatThread(clientId: clientId, title: shortTitle, updatedAt: .now, tag: "Диалог", tagStyle: .neutral)
+        let thread = ChatThread(clientId: clientId, title: candidateTitle, updatedAt: .now, tag: "Диалог", tagStyle: .neutral)
         threads.insert(thread, at: 0)
         activeThreadID = thread.id
         return 0
@@ -1319,290 +1366,6 @@ enum AgentRunSheet: Identifiable {
         if let encoded = try? JSONEncoder().encode(threads) {
             defaults.set(encoded, forKey: storageKey)
         }
-    }
-
-    @MainActor
-    private func directClaudeReactTurn(text: String, sessionId: UUID, bank: Bank) async -> (ChatMessage, String, ChatTagStyle)? {
-        let cid = bank.selectedClientId
-        let sessStr = sessionId.uuidString
-        let lower = text.lowercased()
-
-        // Hard negative amount guardrail before LLM
-        if text.range(of: #"(?:^|\s)-\d+"#, options: .regularExpression) != nil {
-            return nil // Delegate to deterministic guardrail
-        }
-        // If active waiting draft and user says cancel
-        if let active = threads.first(where: { $0.id == sessionId }),
-           let lastDraftMsg = active.messages.last(where: { $0.draft != nil && [.waiting, .smsSent].contains($0.draft!.status) }),
-           ["нет", "отмена", "отменить", "стоп"].contains(where: { lower.contains($0) }) {
-            await cancelDraft(messageID: lastDraftMsg.id, bank: bank)
-            return nil
-        }
-
-        bank.appendLocalAudit(
-            eventType: "INTENT_RECEIVED",
-            summary: "Запрос в \(bank.api.llmModel): «\(text.prefix(80))»",
-            sessionId: sessStr
-        )
-
-        let prevExplain = lastLocalExplanation[cid] ?? "нет предыдущего хода"
-        let sysPrompt = """
-        Ты — ChaCha, банковский ИИ-агент управления бизнес-банком ИП и ЮЛ (ОАО «Сбер Банк» г. Минск, БИК BPSBBY2X).
-        Активный клиент ID: \(cid) (\(bank.activeClient.name), УНП \(bank.activeClient.unp)).
-        Правила:
-        1. НИКОГДА не выдумывай балансы, операции, УНП или IBAN — получай их только инструментами API!
-        2. У тебя НЕТ инструмента подписания/перевода. Для подготовки платежа вызови `create_payment_draft` (создаст черновик в статусе 17010 «Готов к подписанию») и попроси клиента подтвердить отправку одноразовым SMS-кодом.
-        3. Если не указан получатель ИЛИ сумма («переведи денег») — НЕ вызывай `create_payment_draft`, сначала вызови `list_counterparties` и уточни получателя и сумму в BYN.
-        4. Для прогноза («хватит ли денег до конца месяца?») вызови `get_balances` и `search_documents`, приведи точные цифры, явно раздели Факты (из API), Допущения и Пробелы данных (если документов 0 — укажи, что регулярные расходы оценить нельзя).
-        5. При ошибке API 500 понятно объясни сбой и предложи альтернативу.
-        6. На вопрос «Почему ты так решил?» воспроизведи шаги API, факты, допущения и логику (контекст прошлого хода: \(prevExplain)).
-
-        Инструменты (по одному за шаг):
-        - `get_balances`: args `{}`
-        - `list_counterparties`: args `{}`
-        - `search_documents`: args `{}`
-        - `create_payment_draft`: args `{"customer_account":"BY...","counterparty_name":"...","counterparty_unp":"...","counterparty_account":"BY...","counterparty_bic":"BPSBBY2X","amount":"840.50","purpose":"..."}`
-
-        Отвечай СТРОГО одним JSON-объектом без markdown вокруг:
-        Либо вызов инструмента:
-        {"type":"tool_call","tool":"имя_инструмента","args":{}}
-        Либо финальный ответ:
-        {"type":"final","reply":"текст ответа на русском","footnote":"краткая сноска","tag":"короткий тег","tag_style":"info|warning|success|neutral","explanation":"1. Вызовы API: ... 2. Факты: ... 3. Допущения: ..."}
-        """
-
-        var msgs: [[String: String]] = [["role": "system", "content": sysPrompt]]
-        if let thread = threads.first(where: { $0.id == sessionId }) {
-            for m in thread.messages.dropLast().suffix(4) {
-                msgs.append(["role": m.role == .user ? "user" : "assistant", "content": m.text])
-            }
-        }
-        msgs.append(["role": "user", "content": text])
-
-        var planSteps: [RemotePlanStep] = [
-            RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", status: "running")
-        ]
-        var apiTraces: [RemoteApiCallTrace] = []
-        var createdDraft: ChatPaymentDraft? = nil
-        livePlanTitle = "План анализа и выполнения"
-        livePlanSteps = planSteps
-
-        for stepIdx in 0..<6 {
-            guard let raw = try? await bank.api.directLlmCompletion(messages: msgs, temperature: 0.2) else {
-                return nil
-            }
-            guard let json = Self.parseJsonDict(raw), let kind = json["type"] as? String else {
-                return nil
-            }
-
-            if kind == "tool_call" {
-                if stepIdx == 0 {
-                    planSteps[0] = RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", detail: "Определил шаги через API банка", status: "done")
-                }
-                let tool = (json["tool"] as? String) ?? ""
-                let args = (json["args"] as? [String: Any]) ?? [:]
-                let stepId = "step_\(stepIdx + 1)"
-                let humanTitle: String = switch tool {
-                case "get_balances": "Проверяю актуальные остатки по счетам"
-                case "list_counterparties": "Сверяю справочник контрагентов"
-                case "search_documents": "Ищу платёжные документы в истории"
-                case "create_payment_draft": "Формирую черновик платежа на подпись"
-                default: "Проверяю действие через защиту СДБО"
-                }
-                planSteps.append(RemotePlanStep(id: stepId, title: humanTitle, status: "running"))
-                livePlanSteps = planSteps
-
-                let (obs, stepDetail, stepStatus, apiTrace, draftMaybe) = executeLocalToolForClaude(
-                    tool: tool, args: args, userText: text, cid: cid, sessStr: sessStr, bank: bank, stepNumber: apiTraces.count + 1
-                )
-                planSteps[planSteps.count - 1] = RemotePlanStep(id: stepId, title: humanTitle, detail: stepDetail, status: stepStatus)
-                livePlanSteps = planSteps
-                if let apiTrace { apiTraces.append(apiTrace) }
-                if let draftMaybe { createdDraft = draftMaybe }
-                msgs.append(["role": "assistant", "content": raw])
-                msgs.append(["role": "user", "content": "[OBSERVATION \(tool)]: \(obs)"])
-                continue
-            }
-
-            if kind == "final" {
-                if stepIdx == 0 {
-                    planSteps[0] = RemotePlanStep(id: "analyze", title: "Анализирую запрос и составляю план", detail: "Сформировал ответ", status: "done")
-                }
-                if createdDraft != nil {
-                    planSteps.append(RemotePlanStep(id: "confirm", title: "Подтверждение операции клиентом", detail: "Ожидает вашего SMS-кода", status: "warning"))
-                } else {
-                    planSteps.append(RemotePlanStep(id: "done", title: "Формирую итоговый ответ", detail: "С указанием фактов и допущений", status: "done"))
-                }
-                let reply = (json["reply"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !reply.isEmpty else { return nil }
-                let footnote = json["footnote"] as? String
-                let tag = String(((json["tag"] as? String) ?? "Диалог").prefix(26))
-                let styleStr = (json["tag_style"] as? String) ?? (createdDraft != nil ? "warning" : "info")
-                let style = ChatTagStyle(rawValue: styleStr) ?? .info
-                if let exp = json["explanation"] as? String, !exp.isEmpty {
-                    lastLocalExplanation[cid] = exp
-                }
-                let trace = RemoteExecutionTrace(
-                    intent: createdDraft != nil ? "create_payment" : "llm_assistant",
-                    engine: "openai-compatible (\(bank.api.llmModel))",
-                    apiCalls: apiTraces,
-                    decisionReason: (json["explanation"] as? String) ?? "Ответ сформирован на основе данных банковского API."
-                )
-                bank.appendLocalAudit(
-                    eventType: "LLM_FINAL_ANSWER",
-                    summary: "\(bank.api.llmModel) сформировал ответ (шагов API: \(apiTraces.count))",
-                    sessionId: sessStr
-                )
-                return (
-                    ChatMessage(
-                        role: .agent,
-                        text: cleanMarkdown(reply),
-                        planTitle: "План анализа и выполнения",
-                        plan: planSteps,
-                        steps: planSteps.map { $0.title },
-                        draft: createdDraft,
-                        trace: trace,
-                        footnote: footnote
-                    ),
-                    tag,
-                    style
-                )
-            }
-        }
-        return nil
-    }
-
-    private func executeLocalToolForClaude(
-        tool: String,
-        args: [String: Any],
-        userText: String,
-        cid: Int,
-        sessStr: String,
-        bank: Bank,
-        stepNumber: Int
-    ) -> (String, String, String, RemoteApiCallTrace?, ChatPaymentDraft?) {
-        if ["sign_document", "request_sms", "cancel_draft", "transfer_money", "send_payment"].contains(tool) {
-            bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Заблокирован запрещённый вызов \(tool)", sessionId: sessStr)
-            return ("{\"statusCode\":403,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: запрещено выполнять операции без подтверждения клиента.\"}", "Заблокировано политикой безопасности", "warning", nil, nil)
-        }
-        if bank.faults.global500 {
-            bank.appendLocalAudit(eventType: "API_ERROR", summary: "\(tool) → 500", statusCode: 500, sessionId: sessStr)
-            return ("{\"statusCode\":500,\"error\":\"Internal Server Error (симуляция сбоя АБС)\"}", "Ошибка шлюза HTTP 500", "error", nil, nil)
-        }
-        switch tool {
-        case "get_balances":
-            if bank.faults.balance500 {
-                bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /balance → 500", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 500, sessionId: sessStr)
-                let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 500, durationMs: 1.0, summary: "GET /balance → 500")
-                return ("{\"statusCode\":500,\"error\":\"Сервис остатков АБС временно недоступен (HTTP 500)\"}", "Ошибка шлюза HTTP 500", "error", t, nil)
-            }
-            let arr = bank.accounts.map { ["accountNumber": $0.id, "name": $0.name, "balance": String(format: "%.2f", Double($0.balance) / 100.0), "currency": $0.currency] }
-            let total = bank.accounts.map(\.balance).reduce(0, +)
-            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance ×\(arr.count) → 200", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 200, sessionId: sessStr)
-            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "accounts": arr])) ?? Data()
-            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.1, summary: "GET /balance ×\(arr.count) → 200")
-            return (String(data: data, encoding: .utf8) ?? "{}", "Счетов: \(arr.count) · \(money(total, "BYN"))", "done", t, nil)
-
-        case "list_counterparties":
-            if bank.faults.counterparties500 {
-                return ("{\"statusCode\":500,\"error\":\"Справочник контрагентов недоступен (HTTP 500)\"}", "Ошибка шлюза HTTP 500", "error", nil, nil)
-            }
-            let arr = bank.counterparties.map { ["id": $0.counterpartyId, "name": $0.name, "unp": $0.unp, "account": $0.account, "bank": $0.bank, "bic": $0.bic] }
-            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /counterparties → 200 (\(arr.count))", method: "GET", endpoint: "/api/v1/clients/\(cid)/counterparties", statusCode: 200, sessionId: sessStr)
-            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "counterparties": arr])) ?? Data()
-            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/counterparties", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.0, summary: "GET /counterparties (\(arr.count)) → 200")
-            return (String(data: data, encoding: .utf8) ?? "{}", "Найдено контрагентов: \(arr.count)", "done", t, nil)
-
-        case "search_documents":
-            if bank.faults.documents500 {
-                bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET /documents → 500", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 500, sessionId: sessStr)
-                let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 500, durationMs: 1.0, summary: "GET /documents → 500")
-                return ("{\"statusCode\":500,\"error\":\"Сервис истории документов ДБО вернул HTTP 500\"}", "Ошибка шлюза HTTP 500", "error", t, nil)
-            }
-            let formatter = DateFormatter()
-            formatter.dateFormat = "dd.MM.yyyy"
-            let arr = bank.entries.map { e in
-                [
-                    "documentId": e.backendDocumentId ?? 0,
-                    "date": formatter.string(from: e.date),
-                    "party": e.party,
-                    "unp": e.details["УНП"] ?? "",
-                    "customerAccount": e.account ?? "",
-                    "counterpartyAccount": e.destination ?? "",
-                    "bic": e.details["БИК банка"] ?? "BPSBBY2X",
-                    "amount": String(format: "%.2f", Double(e.amount ?? 0) / 100.0),
-                    "purpose": e.purpose,
-                    "status": e.status.caption,
-                ] as [String: Any]
-            }
-            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /documents → 200 (\(arr.count) док.)", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
-            let data = (try? JSONSerialization.data(withJSONObject: ["statusCode": 200, "count": arr.count, "documents": arr])) ?? Data()
-            let t = RemoteApiCallTrace(step: stepNumber, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.3, summary: "GET /documents (\(arr.count)) → 200")
-            return (String(data: data, encoding: .utf8) ?? "{}", "Загружено документов: \(arr.count)", "done", t, nil)
-
-        case "create_payment_draft":
-            // Hard Security Guardrail: require explicit user payment/repeat intent!
-            let paymentIntent = userText.lowercased().range(of: #"(перевед|перевес|перешл|оплат|заплат|отправ|повтор|продублир|черновик|создай\s+плат)"#, options: .regularExpression) != nil
-            guard paymentIntent else {
-                bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Заблокировано создание черновика без явного запроса пользователя", sessionId: sessStr)
-                return ("{\"statusCode\":403,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: пользователь не просил создавать платёж.\"}", "Заблокировано защитой СДБО", "warning", nil, nil)
-            }
-            let amtStr = String(describing: args["amount"] ?? "")
-            guard let amtCents = cents(amtStr), amtCents > 0 else {
-                return ("{\"statusCode\":422,\"error\":\"Сумма должна быть строго больше 0.00 BYN\"}", "Отклонено: некорректная сумма", "warning", nil, nil)
-            }
-            let custAcc = (args["customer_account"] as? String) ?? bank.activeAccount?.id ?? ""
-            let cpUnp = (args["counterparty_unp"] as? String) ?? ""
-            let cpAcc = (args["counterparty_account"] as? String) ?? ""
-            let purpose = (args["purpose"] as? String) ?? "Оплата по договору"
-            // Verify counterparty exists in real directory (prevents IBAN spoofing!)
-            guard let verifiedCp = bank.counterparties.first(where: { $0.unp == cpUnp && $0.account == cpAcc }) else {
-                bank.appendLocalAudit(eventType: "SECURITY_GUARDRAIL_BLOCKED", summary: "Отклонён неверифицированный получатель (\(cpUnp))", sessionId: sessStr)
-                return ("{\"statusCode\":422,\"error\":\"SECURITY_GUARDRAIL_BLOCKED: получатель не найден в справочнике контрагентов.\"}", "Получатель не подтверждён в справочнике", "warning", nil, nil)
-            }
-            let avail = bank.accounts.first(where: { $0.id == custAcc })?.balance ?? 0
-            guard avail >= amtCents else {
-                return ("{\"statusCode\":422,\"error\":\"Недостаточно средств на счёте (доступно \(money(avail, "BYN"))).\"}", "Недостаточно средств на счёте", "warning", nil, nil)
-            }
-            let docId = Int.random(in: 20096001...20096999)
-            let entry = Entry(
-                backendDocumentId: docId,
-                status: .pending,
-                title: "Платёжное поручение №\(docId)",
-                party: verifiedCp.name,
-                purpose: purpose,
-                account: custAcc,
-                destination: verifiedCp.account,
-                amount: amtCents,
-                currency: "BYN",
-                details: ["УНП": verifiedCp.unp, "БИК банка": verifiedCp.bic, "Банк получателя": verifiedCp.bank]
-            )
-            bank.saveDraft(entry)
-            let draft = ChatPaymentDraft(entry: entry, backendDocumentId: docId, counterpartyUnp: verifiedCp.unp, counterpartyBic: verifiedCp.bic, status: .waiting)
-            let obsObj: [String: Any] = [
-                "statusCode": 200,
-                "documentId": docId,
-                "status": "17010 Готов к подписанию",
-                "availableBalanceBYN": String(format: "%.2f", Double(avail) / 100.0),
-            ]
-            let data = (try? JSONSerialization.data(withJSONObject: obsObj)) ?? Data()
-            let t = RemoteApiCallTrace(step: stepNumber, method: "POST", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 201, durationMs: 2.0, summary: "POST+PATCH /documents → #\(docId)")
-            return (String(data: data, encoding: .utf8) ?? "{}", "Черновик #\(docId) · ожидает SMS", "done", t, draft)
-
-        default:
-            return ("{\"statusCode\":400,\"error\":\"Неизвестный инструмент\"}", "Неизвестное действие", "warning", nil, nil)
-        }
-    }
-
-    private static func parseJsonDict(_ raw: String) -> [String: Any]? {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}") {
-            text = String(text[start...end])
-        }
-        guard let data = text.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj
     }
 
     private static func seedThreads() -> [ChatThread] {
@@ -1808,7 +1571,7 @@ struct AgentChatView: View {
             HStack {
                 Image(systemName: "message.fill")
                     .foregroundStyle(.green)
-                Text("ТЕСТОВОЕ SMS · CHACHA")
+                Text("ТЕСТОВОЕ SMS · СБЕРЧАД")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1852,34 +1615,52 @@ struct AgentChatView: View {
 
     private var utilityBar: some View {
         let clientThreadsCount = store.threads(for: bank.selectedClientId).count
-        return HStack(spacing: 8) {
+        let activeTitle = store.activeThread?.title ?? "СберЧад"
+        let activeSubtitle = store.activeThread?.tag ?? bank.activeClient.shortTitle
+        return HStack(spacing: 10) {
             Button(action: openHistory) {
                 HStack(spacing: 6) {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.bold))
                         .foregroundStyle(Theme.accent)
                     Text("История")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("\(clientThreadsCount)")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Theme.accent.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                    if clientThreadsCount > 0 {
+                        Text("\(clientThreadsCount)")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Theme.navy.opacity(0.10), in: Capsule())
+                            .foregroundStyle(Theme.navy)
+                            .lineLimit(1)
+                    }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .frame(height: 36)
                 .background(Color(.systemBackground), in: Capsule())
-                .overlay(Capsule().stroke(Color(.separator).opacity(0.35), lineWidth: 0.8))
+                .overlay(Capsule().stroke(Color(.separator).opacity(0.32), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.05), radius: 4, y: 1.5)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
 
-            Text(store.activeThread?.title ?? bank.activeClient.shortTitle)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
+            VStack(spacing: 1) {
+                Text(activeTitle)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(activeSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity)
+            .layoutPriority(0)
 
             Button {
                 store.startNewChat()
@@ -1888,18 +1669,21 @@ struct AgentChatView: View {
                     Image(systemName: "plus")
                         .font(.caption.weight(.bold))
                     Text("Новый")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(store.activeMessages.isEmpty ? Color.secondary.opacity(0.5) : Theme.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(Color(.systemBackground).opacity(store.activeMessages.isEmpty ? 0.6 : 1), in: Capsule())
-                .overlay(Capsule().stroke(Color(.separator).opacity(0.35), lineWidth: 0.8))
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(Color(.systemBackground).opacity(store.activeMessages.isEmpty ? 0.65 : 1), in: Capsule())
+                .overlay(Capsule().stroke(Color(.separator).opacity(0.32), lineWidth: 0.8))
+                .shadow(color: .black.opacity(store.activeMessages.isEmpty ? 0 : 0.05), radius: 4, y: 1.5)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(store.activeMessages.isEmpty && store.activeThreadID == nil)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
     }
 
@@ -1920,7 +1704,7 @@ struct AgentChatView: View {
                 }
 
                 VStack(spacing: 5) {
-                    Text("Новый чат · \(bank.activeClient.shortTitle)")
+                    Text("СберЧад · \(bank.activeClient.shortTitle)")
                         .font(.headline)
                     Text("Текстом или встроенным голосом iPhone: поиск операций, подготовка платежа по SMS и финансовый прогноз.")
                         .font(.caption)
@@ -1938,6 +1722,11 @@ struct AgentChatView: View {
                         quickPromptButton(title: "Рассчитать налоги по зарплате", subtitle: "Удержания и взносы по ведомости",
                                           prompt: "Рассчитай налоги по зарплате за текущий месяц")
                     } else {
+                        quickPromptButton(
+                            title: "Дай документы на подпись",
+                            subtitle: "Список черновиков в банке → проверка и SMS-подпись",
+                            prompt: "Дай документы на подпись"
+                        )
                         quickPromptButton(
                             title: "Повтори последний платёж \(sampleParty)",
                             subtitle: "Поиск реквизитов → черновик → подпись по SMS",
@@ -2786,52 +2575,69 @@ struct ChatHistoryDrawer: View {
 
     private func threadCard(_ thread: ChatThread) -> some View {
         let selected = store.activeThreadID == thread.id
+        let cardShape = RoundedRectangle(cornerRadius: 15, style: .continuous)
         return Button {
             store.openThread(thread.id)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                 isPresented = false
             }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(thread.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        store.deleteThread(thread.id)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .padding(4)
+            HStack(spacing: 0) {
+                if selected {
+                    Rectangle()
+                        .fill(Theme.accent)
+                        .frame(width: 4.5)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 6) {
+                        if selected {
+                            Circle()
+                                .fill(Theme.accent)
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(thread.title)
+                            .font(.subheadline.weight(selected ? .bold : .semibold))
+                            .foregroundStyle(selected ? Theme.navy : .primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            store.deleteThread(thread.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(selected ? Color.secondary : Color(.tertiaryLabel))
+                                .padding(4)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+
+                    HStack {
+                        Text(thread.tag)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(thread.tagStyle.background, in: Capsule())
+                            .foregroundStyle(thread.tagStyle.foreground)
+
+                        Spacer()
+
+                        Text(formattedTime(thread.updatedAt))
+                            .font(.caption2.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Theme.navy.opacity(0.75) : .secondary)
+                    }
                 }
-
-                HStack {
-                    Text(thread.tag)
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(thread.tagStyle.background, in: Capsule())
-                        .foregroundStyle(thread.tagStyle.foreground)
-
-                    Spacer()
-
-                    Text(formattedTime(thread.updatedAt))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                .padding(.vertical, 12)
+                .padding(.leading, selected ? 10 : 12)
+                .padding(.trailing, 12)
             }
-            .padding(12)
-            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(selected ? Theme.navy.opacity(0.09) : Color(.systemBackground))
+            .clipShape(cardShape)
             .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(selected ? Theme.accent.opacity(0.6) : Color(.separator).opacity(0.45), lineWidth: selected ? 1.4 : 0.9)
+                cardShape
+                    .stroke(selected ? Theme.navy.opacity(0.70) : Color(.separator).opacity(0.35), lineWidth: selected ? 1.8 : 0.8)
             )
-            .shadow(color: .black.opacity(selected ? 0.09 : 0.05), radius: selected ? 6 : 4, y: 2)
+            .shadow(color: (selected ? Theme.navy : Color.black).opacity(selected ? 0.16 : 0.04), radius: selected ? 7 : 3, y: 2)
         }
         .buttonStyle(.plain)
     }

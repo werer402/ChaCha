@@ -1,4 +1,4 @@
-"""FastAPI application wiring Mock Bank API, Agent Orchestrator, Whisper STT, and Audit Log."""
+"""FastAPI application wiring Mock Bank API, Agent Orchestrator, and Audit Log."""
 from __future__ import annotations
 
 from fastapi import FastAPI
@@ -9,15 +9,14 @@ from .agent_router import create_agent_and_demo_router
 from .audit import AuditLogger
 from .bank_router import create_bank_router, register_bank_exception_handler
 from .bank_store import BankStore
-from .speech import SpeechTranscriber
 from .sms import SmsGateway
 
 
 def create_app(store: BankStore | None = None, audit: AuditLogger | None = None) -> FastAPI:
     app = FastAPI(
-        title="ChaCha — AI Business Banking Agent & Mock СДБО API",
+        title="СберЧад — AI Business Banking Agent & Mock СДБО API",
         version="1.0.0",
-        description="Space Hackathon with VADAROD — локальный защищённый контур (FastAPI + Ollama Qwen + Whisper + СДБО Mock API)",
+        description="Space Hackathon with VADAROD — локальный защищённый контур (FastAPI + локальный Qwen + СДБО Mock API)",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -30,12 +29,11 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
     bank_store = store or BankStore()
     audit_logger = audit or AuditLogger()
     orchestrator = AgentOrchestrator(app, audit_logger)
-    speech = SpeechTranscriber()
 
     register_bank_exception_handler(app, audit_logger)
     app.include_router(create_bank_router(bank_store, audit_logger, SmsGateway.from_env()))
     app.include_router(
-        create_agent_and_demo_router(app, bank_store, audit_logger, orchestrator, speech)
+        create_agent_and_demo_router(app, bank_store, audit_logger, orchestrator)
     )
 
     @app.get("/api/health")
@@ -57,7 +55,6 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
                   "activeModel": model_config.model if model_ready else None,
                   "availableModels": [model_config.model] if model_ready else [],
                   "url": model_config.base_url}
-        whisper = await speech.status()
         return {
             "status": "ok",
             "financeApiVersion": 1,
@@ -66,13 +63,11 @@ def create_app(store: BankStore | None = None, audit: AuditLogger | None = None)
             "faults": bank_store.faults.model_dump(),
             "llm": orchestrator.llm_config.public_summary(),
             "ollama": ollama,
-            "whisper": whisper,
         }
 
     app.state.bank_store = bank_store
     app.state.audit_logger = audit_logger
     app.state.orchestrator = orchestrator
-    app.state.speech = speech
     return app
 
 

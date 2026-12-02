@@ -1,4 +1,4 @@
-"""Multi-step ReAct Banking Agent powered by claude-sonnet-4-6 via OpenAI-compatible API."""
+"""Multi-step ReAct Banking Agent powered by local Qwen via OpenAI-compatible API."""
 from __future__ import annotations
 
 import datetime as dt
@@ -66,7 +66,7 @@ def _compact_doc_view(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-REACT_SYSTEM_PROMPT = """Ты — ChaCha, умный и живой финансовый помощник предпринимателя в бизнес-банке ОАО «Сбер Банк» г. Минск (БИК BPSBBY2X).
+REACT_SYSTEM_PROMPT = """Ты — СберЧад, умный и живой финансовый помощник предпринимателя в бизнес-банке ОАО «Сбер Банк» г. Минск (БИК BPSBBY2X).
 Текущая дата: {today_iso}. Активный клиент ID: {client_id}. Предпочитаемый счёт в UI: {preferred_account}.
 
 СТИЛЬ ОБЩЕНИЯ:
@@ -112,7 +112,7 @@ REACT_SYSTEM_PROMPT = """Ты — ChaCha, умный и живой финанс�
 }"""
 
 
-async def run_claude_react_turn(
+async def run_react_turn(
     *,
     llm_config: LlmConfigStore,
     bank_client: Any,

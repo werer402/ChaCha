@@ -24,7 +24,7 @@ from .finance_workflows import AnalysisQuery, analysis_turn, report_days, route_
 from .progress import PlanTracker, progress
 from .payment_input import PAYMENT_QUERY, resolve_payee, split_payment
 from .llm_config import LlmConfigStore, is_private_or_loopback_host
-from .llm_react_agent import run_claude_react_turn
+from .llm_react_agent import run_react_turn
 from .schemas import (
     AgentChatResponse,
     AgentDraftCard,
@@ -36,6 +36,12 @@ from .schemas import (
 
 TAX_QUERY = re.compile(r"(?:какие|сколько|посчита\w*|рассчита\w*|расч[её]т|ставк\w*|срок\w*|долж\w*|нужно).{0,85}\bналог\w*|\bналог\w*.{0,55}(?:заплат\w*|уплат\w*|посчита\w*|рассчита\w*|сколько)", re.I)
 TEMPLATE_QUERY = re.compile(r"(?:заполн\w*|подстав\w*|автозаполн\w*).{0,75}(?:шаблон\w*|документ\w*|заявлен\w*)", re.I)
+PENDING_DOCS_QUERY = re.compile(
+    r"(?:документ\w*|черновик\w*|плат[её]ж\w*|поручени\w*|ведомост\w*|что\s+(?:у\s+меня\s+)?|какие\s+|покажи|дай|выдай|открой|пришли|скинь|хочу\s+подписать|подпиши).{0,55}(?:на\s+подпис\w*|к\s+подписани\w*|ждут\s+подпис\w*|ожида\w*\s+подпис\w*)"
+    r"|(?:подпиши|подписать)\s+(?:документ\w*|черновик\w*|плат[её]ж\w*)(?:\s+#?\d+)?\b"
+    r"|^(?:документ\w*|черновик\w*)\s+на\s+подпис\w*[?!.\s]*$",
+    re.I,
+)
 
 DEMO_JWT = "Bearer chacha-local- contour-jwt"
 
@@ -82,6 +88,19 @@ def _stem_ru(word: str) -> str:
 
 
 OLLAMA_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_pending_documents",
+            "description": "Показать и выдать пользователю документы на подпись (статус 17010 «Готов к подписанию») для проверки реквизитов и подписания по SMS.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "Конкретный ID документа на подпись (опционально)"},
+                },
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -494,8 +513,9 @@ class AgentOrchestrator:
             )
 
         template_request = bool(TEMPLATE_QUERY.search(text))
+        pending_docs_request = bool(PENDING_DOCS_QUERY.search(text)) and not template_request
         repeat_request = bool(re.search(r"^(?:повтори(?:те)?|продублируй(?:те)?|такой\s+же\s+плат[её]ж)", lower))
-        payment_request = bool(PAYMENT_QUERY.search(text))
+        payment_request = bool(PAYMENT_QUERY.search(text)) and not pending_docs_request
         if payment_request and not lower.startswith("не ") and ctx.pending_draft:
             old_id = ctx.pending_draft.documentId
             cancelled = self.asgi_app.state.bank_store.cancel_draft(client_id, old_id)
@@ -699,7 +719,7 @@ class AgentOrchestrator:
             )
 
         # 3. Handle continuation of multi-turn slot-filling if awaiting_slot is active
-        if ctx.awaiting_slot and not template_request and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|покажи|найди|история|повтори)\b", lower):
+        if ctx.awaiting_slot and not template_request and not pending_docs_request and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|покажи|найди|история|повтори)\b", lower):
             slot_mode = ctx.awaiting_slot
             if slot_mode == "search_counterparty":
                 ctx.awaiting_slot = None
@@ -726,9 +746,9 @@ class AgentOrchestrator:
                 ctx.awaiting_slot = None
 
         # 4. Full ReAct agent for larger local Qwen models (>=7B / CHACHA_LLM_REACT=1) or external frontier models
-        if self.llm_config.prefers_react_loop and planner_allowed(self.llm_config.base_url) and not template_request:
+        if self.llm_config.prefers_react_loop and planner_allowed(self.llm_config.base_url) and not template_request and not pending_docs_request:
             try:
-                react_resp = await run_claude_react_turn(
+                react_resp = await run_react_turn(
                     llm_config=self.llm_config,
                     bank_client=bank,
                     ctx=ctx,
@@ -745,8 +765,11 @@ class AgentOrchestrator:
                 pass
 
         # 5. Local Qwen tool selection + verified banking executors (zero-hallucination, fast)
-        ollama_plan = await self._try_ollama_tool_plan(text, ctx)
-        if template_request and (ollama_plan is None or ollama_plan[0] != "fill_document_templates"):
+        ollama_plan = None if pending_docs_request else await self._try_ollama_tool_plan(text, ctx)
+        if pending_docs_request:
+            trace.engine = "guarded-nlu-router"
+            resp = await self._exec_pending_documents(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
+        elif template_request and (ollama_plan is None or ollama_plan[0] != "fill_document_templates"):
             trace.engine = "guarded-nlu-router"
             resp = await self._exec_templates(bank, ctx, trace, text, preferred_account)
         elif payment_request and (ollama_plan is None or ollama_plan[0] != "create_new_payment_draft"):
@@ -803,7 +826,7 @@ class AgentOrchestrator:
         gaps_block = "\n".join(f"- {g}" for g in resp.trace.gaps) or "- Нет"
 
         system_prompt = (
-            "Ты — ChaCha, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
+            "Ты — СберЧад, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
             "Сформулируй естественный, понятный и лаконичный ответ на русском языке именно на вопрос пользователя, "
             "опираясь СТРОГО на проверенные факты из банковского API ниже.\n"
             "Правила:\n"
@@ -819,7 +842,7 @@ class AgentOrchestrator:
         # For conversational follow-ups ("и что?", "подробнее"), let Qwen answer naturally using dialog history without repeating the canned profile card
         if resp.trace.intent == "general_help" and ctx.history:
             system_prompt = (
-                "Ты — ChaCha, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
+                "Ты — СберЧад, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
                 "Пользователь написал короткую реплику в продолжение диалога (например, «и что?», «подробнее», «что посоветуешь?»).\n"
                 "Ответь естественно, по-человечески и строго по контексту предыдущих сообщений (2–4 коротких предложения на русском).\n"
                 "НЕ выдумывай новые цифры, счета или платежи — опирайся только на то, что уже обсуждалось в диалоге, и предложи 1–2 конкретных полезных следующих шага."
@@ -852,7 +875,7 @@ class AgentOrchestrator:
             return None
 
         cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
-        cleaned = re.sub(r"^(?:ответ|chaCha|ассистент)\s*:\s*", "", cleaned, flags=re.I).strip()
+        cleaned = re.sub(r"^(?:ответ|сберчад|chacha|ассистент)\s*:\s*", "", cleaned, flags=re.I).strip()
         if len(cleaned) < 18 or len(cleaned) > 1600:
             return None
         # Ensure Russian output (avoid accidental Chinese/English drift on tiny models)
@@ -892,6 +915,10 @@ class AgentOrchestrator:
     ) -> AgentChatResponse:
         if tool_name == "explain_previous_decision":
             return self._build_explanation_response(ctx, ctx.client_id)
+        if tool_name == "get_pending_documents":
+            return await self._exec_pending_documents(
+                bank, ctx, trace, raw_text=raw_text, preferred_account=preferred_account
+            )
         if tool_name == "check_balance_and_forecast":
             forecast = bool(
                 re.search(
@@ -936,6 +963,214 @@ class AgentOrchestrator:
                 preferred_account=preferred_account,
             )
         return await self._route_deterministic(raw_text, bank, ctx, trace, preferred_account)
+
+    async def _exec_pending_documents(
+        self,
+        bank: BankInternalClient,
+        ctx: SessionContext,
+        trace: ExecutionTrace,
+        *,
+        raw_text: str,
+        preferred_account: str | None,
+    ) -> AgentChatResponse:
+        trace.intent = "pending_documents"
+        plan = PlanTracker(
+            "План: Документы на подпись",
+            [
+                ("fetch", "Загружаю документы со статусом «Готов к подписанию»"),
+                ("prepare", "Подготавливаю карточку для проверки и SMS-подписи"),
+            ],
+        )
+        plan.start("fetch")
+        doc_code, docs, _ = await bank.request(
+            "GET",
+            f"/api/v1/clients/{ctx.client_id}/documents",
+            params={"docType": "PAYDOCBY", "statusId": 17010, "limit": 50},
+        )
+        if doc_code != 200:
+            plan.fail("fetch", f"Ошибка шлюза HTTP {doc_code}")
+            return self._handle_api_error(ctx, trace, "списка документов на подпись", doc_code, docs, plan=plan)
+
+        pending_docs = [d for d in (docs if isinstance(docs, list) else []) if d.get("status", {}).get("id") == 17010]
+
+        if not pending_docs:
+            # Check if there is a pending payroll sheet waiting for SMS in this session
+            if ctx.pending_payroll_id:
+                payroll = self.asgi_app.state.bank_store.payroll_view(ctx.client_id, ctx.pending_payroll_id, ctx.session_id)
+                if payroll and payroll.get("statusId") == 17010:
+                    plan.done("fetch", f"Найдена зарплатная ведомость #{ctx.pending_payroll_id}")
+                    plan.warn("prepare", "Ожидает подтверждения по SMS")
+                    trace.facts.append(f"Найдена зарплатная ведомость #{ctx.pending_payroll_id} на сумму {payroll['net']} BYN (статус 17010).")
+                    trace.decisionReason = "Выдана ожидающая подписи зарплатная ведомость для проверки и SMS-подтверждения."
+                    return AgentChatResponse(
+                        sessionId=ctx.session_id,
+                        clientId=ctx.client_id,
+                        reply=f"На подпись ждёт зарплатная ведомость **#{ctx.pending_payroll_id}** на сумму **{payroll['net']} BYN**. Проверьте расчёт и подтвердите отправку кодом из SMS:",
+                        planTitle=plan.title,
+                        plan=plan.to_plan_steps(),
+                        steps=plan.to_step_labels(),
+                        payroll=payroll,
+                        footnote="Без вашего подтверждения и одноразового SMS-кода списания не выполняются.",
+                        trace=trace,
+                        tag="Ведомость · SMS",
+                        tagStyle="warning",
+                    )
+
+            # If user asked to give a NEW payment document to sign with explicit amount/recipient (e.g. "Дай документ на подпись ООО Альфа 300 BYN")
+            recipient_hint, amt_hint, _, amt_err = split_payment(raw_text)
+            if amt_hint is not None or amt_err:
+                return await self._exec_create_payment(
+                    bank, ctx, trace, raw_text=raw_text, preferred_account=preferred_account
+                )
+
+            plan.done("fetch", "Документов в статусе 17010 сейчас нет")
+            plan.done("prepare", "Подобрал быстрые варианты подготовки документа")
+            cp_code, cps, _ = await bank.request("GET", f"/api/v1/clients/{ctx.client_id}/counterparties")
+            cp_list = cps if cp_code == 200 and isinstance(cps, list) else []
+            hist_code, hist_docs, _ = await bank.request(
+                "GET", f"/api/v1/clients/{ctx.client_id}/documents", params={"docType": "PAYDOCBY", "limit": 5}
+            )
+            hist_list = hist_docs if hist_code == 200 and isinstance(hist_docs, list) else []
+
+            suggestions: list[str] = []
+            if hist_list:
+                first_cp = _doc_attrs(hist_list[0]).get("COMMON_COLUMNS_CONTRAGENT")
+                if first_cp:
+                    suggestions.append(f"Повтори последний платёж {first_cp}")
+            if cp_list:
+                target_cp = cp_list[min(1, len(cp_list) - 1)]["name"]
+                suggestions.append(f"Переведи 500 BYN {target_cp} за материалы")
+            suggestions.append("Заполни шаблонные документы")
+
+            trace.facts.append(
+                f"GET /api/v1/clients/{ctx.client_id}/documents?statusId=17010 вернул 0 документов на подпись."
+            )
+            trace.decisionReason = "Активных черновиков в статусе 17010 нет — агент честно сообщил об этом и предложил сразу подготовить новый документ на подпись."
+            return AgentChatResponse(
+                sessionId=ctx.session_id,
+                clientId=ctx.client_id,
+                reply=(
+                    "Сейчас нет документов, ожидающих вашей подписи.\n\n"
+                    "Могу прямо сейчас подготовить документ на подпись — выберите вариант ниже или напишите получателя и сумму (например, *«Переведи 500 BYN ООО Альфа за товары»*)."
+                ),
+                planTitle=plan.title,
+                plan=plan.to_plan_steps(),
+                steps=plan.to_step_labels(),
+                suggestions=suggestions[:3],
+                footnote="Как только документ будет готов, я выдам его карточку в чат для подтверждения по SMS.",
+                trace=trace,
+                tag="На подпись · 0",
+                tagStyle="neutral",
+            )
+
+        plan.done("fetch", f"Найдено документов на подпись: {len(pending_docs)}")
+        plan.start("prepare")
+
+        # Select specific requested document (#id or counterparty) or default to latest pending doc
+        requested_id_m = re.search(r"#?(\d{5,15})\b", raw_text)
+        selected_doc = pending_docs[0]
+        if requested_id_m:
+            req_id_int = int(requested_id_m.group(1))
+            found = next((d for d in pending_docs if int(d["id"]) == req_id_int), None)
+            if found is not None:
+                selected_doc = found
+        else:
+            # Try matching counterparty name from user prompt
+            pending_parties = [
+                {"name": _doc_attrs(d).get("COMMON_COLUMNS_CONTRAGENT", ""), "unp": _doc_attrs(d).get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "")}
+                for d in pending_docs
+            ]
+            matched = self._match_counterparty_in_text(raw_text, pending_parties)
+            if matched:
+                target_unp = matched[0]["unp"]
+                found = next(
+                    (d for d in pending_docs if _doc_attrs(d).get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER") == target_unp),
+                    None,
+                )
+                if found is not None:
+                    selected_doc = found
+
+        at = _doc_attrs(selected_doc)
+        doc_id = int(selected_doc["id"])
+        cp_name = at.get("COMMON_COLUMNS_CONTRAGENT", "Контрагент")
+        cp_unp = at.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "")
+        cp_acc = at.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "")
+        cp_bank = at.get("CONTRAGENT_BANK_NAME", "ОАО 'СБЕР БАНК' Г.МИНСК")
+        cp_bic = at.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC", "BPSBBY2X")
+        cust_acc = at.get("COMMON_COLUMNS_CUSTOMER_ACCOUNT", "")
+        amount_str = at.get("COMMON_COLUMNS_AMOUNT", "0.00")
+        purpose = at.get("PAYMENT_PURPOSE", "Перевод средств")
+
+        draft_card = AgentDraftCard(
+            documentId=doc_id,
+            clientId=ctx.client_id,
+            customerAccount=cust_acc,
+            counterpartyName=cp_name,
+            counterpartyUnp=cp_unp,
+            counterpartyAccount=cp_acc,
+            counterpartyBank=cp_bank,
+            counterpartyBic=cp_bic,
+            amount=amount_str,
+            currency="BYN",
+            purpose=purpose,
+            status="waiting",
+        )
+        # Keep other pending documents untouched in bank_store — just point chat session to the selected document
+        ctx.pending_draft = draft_card
+        plan.warn("prepare", f"Документ #{doc_id} выдан на проверку и SMS-подпись")
+
+        other_docs = [d for d in pending_docs if int(d["id"]) != doc_id]
+        suggestions = [
+            f"Дай документ #{int(d['id'])} на подпись"
+            for d in other_docs[:4]
+        ]
+
+        if len(pending_docs) == 1 or requested_id_m:
+            reply_text = (
+                f"Передаю документ **#{doc_id}** на подпись (**{cp_name}**, **{_fmt_money(amount_str)}**).\n"
+                "Проверьте реквизиты и подтвердите отправку одноразовым SMS-кодом:"
+            )
+            if other_docs:
+                reply_text += f"\n\nТакже на подпись ждут ещё {len(other_docs)} док. — переключитесь кнопкой ниже."
+        else:
+            listing = "\n".join(
+                f"• **#{int(d['id'])}** — {_doc_attrs(d).get('COMMON_COLUMNS_CONTRAGENT', '—')} · **{_fmt_money(_doc_attrs(d).get('COMMON_COLUMNS_AMOUNT', '0.00'))}** ({_doc_attrs(d).get('PAYMENT_PURPOSE', '—')})"
+                for d in pending_docs[:6]
+            )
+            reply_text = (
+                f"На подпись сейчас ждут **{len(pending_docs)}** док.:\n{listing}\n\n"
+                f"Открываю **#{doc_id}** (**{cp_name}**, **{_fmt_money(amount_str)}**) для проверки и SMS-подписи. "
+                "Остальные можно открыть кнопками ниже:"
+            )
+
+        trace.facts.append(
+            f"GET /api/v1/clients/{ctx.client_id}/documents?statusId=17010 вернул {len(pending_docs)} док. на подпись."
+        )
+        trace.facts.append(
+            f"Выдан документ #{doc_id} ({cp_name}, {amount_str} BYN, статус 17010 «Готов к подписанию»)."
+        )
+        trace.assumptions.append(
+            "Реквизиты документа актуальны на текущую дату — проверьте карточку перед вводом SMS-кода."
+        )
+        trace.decisionReason = (
+            f"Из API банка получен список документов на подпись ({len(pending_docs)} шт.); "
+            f"документ #{doc_id} передан пользователю на проверку и подтверждение SMS-кодом без автоподписания."
+        )
+
+        return AgentChatResponse(
+            sessionId=ctx.session_id,
+            clientId=ctx.client_id,
+            reply=reply_text,
+            planTitle=plan.title,
+            plan=plan.to_plan_steps(),
+            steps=plan.to_step_labels(),
+            draft=draft_card,
+            suggestions=suggestions,
+            footnote="Отправка в банк выполняется только после вашего подтверждения одноразовым SMS-кодом.",
+            trace=trace,
+            tag=f"На подпись · {len(pending_docs)}",
+            tagStyle="warning",
+        )
 
     async def _exec_templates(
         self, bank: BankInternalClient, ctx: SessionContext, trace: ExecutionTrace,
@@ -1013,6 +1248,11 @@ class AgentOrchestrator:
         preferred_account: str | None,
     ) -> AgentChatResponse:
         lower = text.lower()
+
+        if PENDING_DOCS_QUERY.search(text):
+            return await self._exec_pending_documents(
+                bank, ctx, trace, raw_text=text, preferred_account=preferred_account
+            )
 
         if re.search(r"\b(повтор\w*|продублир\w*|такой\s+же\s+плат[её]ж)\b", lower):
             amt_m = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*(?:byn|бел|руб|р\b)", lower)

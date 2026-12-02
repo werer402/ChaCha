@@ -18,7 +18,7 @@ enum Theme {
 }
 
 enum Page: Hashable {
-    case home, documents, create, analysis, products
+    case home, documents, create, products, info
 }
 
 enum HomeMode: String, CaseIterable, Identifiable {
@@ -41,6 +41,7 @@ struct RootView: View {
     @State private var page: Page = .home
     @State private var pendingOnly = false
     @State private var historyPresented = false
+    @State private var analysisPresented = false
     @State private var payrollPresented = false
 
     var body: some View {
@@ -55,7 +56,7 @@ struct RootView: View {
                             pendingOnly = true
                             page = .documents
                         },
-                        openAnalysis: { page = .analysis },
+                        openAnalysis: { analysisPresented = true },
                         openPayroll: { payrollPresented = true }
                     )
                 }
@@ -65,17 +66,13 @@ struct RootView: View {
                     .tabItem { Label("Документы", systemImage: "doc.on.doc") }.tag(Page.documents)
 
                 NavigationStack { PaymentsView(bank: bank, openPayroll: { payrollPresented = true }) }
-                    .tabItem { Label("Платежи", systemImage: "arrow.left.arrow.right") }.tag(Page.create)
-
-                NavigationStack {
-                    FinanceAnalysisView(bank: bank, store: chatStore, openHistory: { historyPresented = true },
-                                        openPayroll: { payrollPresented = true })
-                }
-                .tabItem { Label("Анализ", systemImage: "chart.xyaxis.line") }.tag(Page.analysis)
+                    .tabItem { Label("Создать", systemImage: "plus.square") }.tag(Page.create)
 
                 NavigationStack { ProductsView(bank: bank, openPayroll: { payrollPresented = true }) }
                     .tabItem { Label("Продукты", systemImage: "square.grid.2x2") }.tag(Page.products)
 
+                NavigationStack { InfoView(bank: bank) }
+                    .tabItem { Label("Инфо", systemImage: "info.circle") }.tag(Page.info)
             }
             .tint(Theme.accent)
 
@@ -85,6 +82,20 @@ struct RootView: View {
                 store: chatStore,
                 isPresented: $historyPresented
             )
+        }
+        .sheet(isPresented: $analysisPresented) {
+            NavigationStack {
+                FinanceAnalysisView(
+                    bank: bank,
+                    store: chatStore,
+                    openHistory: { historyPresented = true },
+                    openPayroll: {
+                        analysisPresented = false
+                        payrollPresented = true
+                    },
+                    onClose: { analysisPresented = false }
+                )
+            }
         }
         .sheet(isPresented: $payrollPresented) {
             NavigationStack { PayrollView(bank: bank) }

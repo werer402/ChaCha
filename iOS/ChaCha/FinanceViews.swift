@@ -149,6 +149,7 @@ struct FinanceAnalysisView: View {
     @Bindable var store: AgentChatStore
     let openHistory: () -> Void
     let openPayroll: () -> Void
+    var onClose: (() -> Void)? = nil
 
     @State private var showChat = false
     @State private var days = 30
@@ -217,6 +218,13 @@ struct FinanceAnalysisView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Анализ")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let onClose {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть", action: onClose)
+                }
+            }
+        }
         .onChange(of: bank.selectedClientId) { _, _ in account = nil }
         .task(id: query) { await load(query) }
     }

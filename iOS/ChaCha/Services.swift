@@ -272,7 +272,7 @@ struct InfoView: View {
                 item("Политика обработки ПД", icon: "hand.raised") {
                     Text("Используются исключительно синтетические профили Хакатона. Обработка выполняется в локальном контуре без отправки данных в публичные LLM.")
                 }
-                item("О приложении", icon: "info.circle") { Text("ChaCha · Space Hackathon with VADAROD") }
+                item("О приложении", icon: "info.circle") { Text("СберЧад · Space Hackathon with VADAROD") }
             }
         }
         .navigationTitle("Инфо")

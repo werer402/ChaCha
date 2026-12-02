@@ -138,7 +138,7 @@ class LlmConfigStore:
             return self.public_summary()
 
     def _write_env_file(self) -> None:
-        # Replace model fields atomically while retaining SMS, Whisper and demo settings.
+        # Replace model fields atomically while retaining SMS and demo settings.
         values = {
             "CHACHA_MODEL_API_KEY": self.api_key,
             "CHACHA_MODEL_BASE_URL": self.base_url,

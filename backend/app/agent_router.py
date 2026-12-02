@@ -1,4 +1,4 @@
-"""Agent, SMS Confirmation, Whisper STT, Audit Log, and Jury Fault Injection routers."""
+"""Agent, SMS Confirmation, Audit Log, and Jury Fault Injection routers."""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ import uuid
 from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from .agent_orchestrator import DEMO_JWT, AgentOrchestrator, BankInternalClient
@@ -36,7 +36,6 @@ from .schemas import (
     PlanStep,
     RequestSmsResponse,
 )
-from .speech import SpeechTranscriber
 
 
 def create_agent_and_demo_router(
@@ -44,7 +43,6 @@ def create_agent_and_demo_router(
     store: BankStore,
     audit: AuditLogger,
     orchestrator: AgentOrchestrator,
-    speech: SpeechTranscriber,
 ) -> APIRouter:
     router = APIRouter(tags=["AI Agent & Jury Controls"])
 
@@ -303,22 +301,6 @@ def create_agent_and_demo_router(
             "documentId": body.documentId,
             "reply": f"Остановился. Отправка документа #{body.documentId} отменена, средства на счёте не списывались. Факт отмены зафиксирован в аудит-логе.",
         }
-
-    @router.post("/api/agent/transcribe")
-    async def transcribe_voice(file: UploadFile = File(...)) -> dict[str, Any]:
-        audio_bytes = await file.read()
-        try:
-            result = await speech.transcribe(audio_bytes)
-            audit.log(
-                "VOICE_TRANSCRIBED",
-                f"Распознан голосовой запрос ({result['durationMs']} мс): «{result['text'][:80]}»",
-                details={"engine": result["engine"], "bytes": len(audio_bytes)},
-            )
-            return result
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/api/audit/logs", response_model=list[AuditEntry])
     def get_audit_logs(

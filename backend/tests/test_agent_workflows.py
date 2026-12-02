@@ -199,7 +199,7 @@ class WorkflowTests(unittest.TestCase):
 
             _, greet = self.workflow(client, "Привет!", session="greet")
             self.assertEqual(greet["trace"]["intent"], "greeting")
-            self.assertIn("ChaCha", greet["reply"])
+            self.assertIn("СберЧад", greet["reply"])
 
             for help_q in ("А что ты умеешь", "Какие у тебя есть функции через апи банка"):
                 _, h = self.workflow(client, help_q, session="help-q")
@@ -252,3 +252,64 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(cfg.prefers_react_loop)
         cfg.model = "qwen3-1.7b"
         self.assertFalse(cfg.prefers_react_loop)
+
+    def test_agent_can_list_and_hand_over_pending_documents_for_sms_signing(self):
+        with self.start() as client:
+            # 1. When no pending documents exist, agent reports 0 and offers actionable suggestions
+            _, empty = self.workflow(client, "Дай документы на подпись", session="pending-test")
+            self.assertEqual(empty["trace"]["intent"], "pending_documents")
+            self.assertIsNone(empty["draft"])
+            self.assertGreaterEqual(len(empty["suggestions"]), 1)
+
+            # 2. Create two drafts in bank (e.g. from mobile app "Создать" tab)
+            import uuid
+            h = {"Authorization": "Bearer demo", "X-Request-ID": str(uuid.uuid4()), "X-Idempotency-Key": str(uuid.uuid4())}
+            d1 = client.post(f"/api/v1/clients/{CLIENT}/documents", headers=h, json={"docType": "PAYDOCBY"}).json()["id"]
+            client.patch(
+                f"/api/v1/clients/{CLIENT}/documents/{d1}",
+                headers={"Authorization": "Bearer demo", "X-Request-ID": str(uuid.uuid4())},
+                json={"attributes": [
+                    {"enumName": "COMMON_COLUMNS_CUSTOMER_ACCOUNT", "value": "BY02BPSB30121962750139330010"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT", "value": "ООО Альфа"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "value": "200000101"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "value": "BY02BPSB30121962750139330000"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_BANK_BIC", "value": "BPSBBY2X"},
+                    {"enumName": "CONTRAGENT_BANK_NAME", "value": "ОАО 'СБЕР БАНК' Г.МИНСК"},
+                    {"enumName": "COMMON_COLUMNS_AMOUNT", "value": "120.00"},
+                    {"enumName": "PAYMENT_PURPOSE", "value": "Оплата по счёту 1"},
+                ]},
+            )
+            h2 = {"Authorization": "Bearer demo", "X-Request-ID": str(uuid.uuid4()), "X-Idempotency-Key": str(uuid.uuid4())}
+            d2 = client.post(f"/api/v1/clients/{CLIENT}/documents", headers=h2, json={"docType": "PAYDOCBY"}).json()["id"]
+            client.patch(
+                f"/api/v1/clients/{CLIENT}/documents/{d2}",
+                headers={"Authorization": "Bearer demo", "X-Request-ID": str(uuid.uuid4())},
+                json={"attributes": [
+                    {"enumName": "COMMON_COLUMNS_CUSTOMER_ACCOUNT", "value": "BY02BPSB30121962750139330010"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT", "value": "ООО Бета"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "value": "200000102"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "value": "BY02BPSB30121962750118273645"},
+                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_BANK_BIC", "value": "BPSBBY2X"},
+                    {"enumName": "CONTRAGENT_BANK_NAME", "value": "ОАО 'СБЕР БАНК' Г.МИНСК"},
+                    {"enumName": "COMMON_COLUMNS_AMOUNT", "value": "250.00"},
+                    {"enumName": "PAYMENT_PURPOSE", "value": "Оплата за материалы"},
+                ]},
+            )
+
+            # 3. Ask agent for pending documents -> hands over draft + suggestion for the other doc
+            _, res = self.workflow(client, "Покажи документы на подпись", session="pending-test")
+            self.assertEqual(res["trace"]["intent"], "pending_documents")
+            self.assertIsNotNone(res["draft"])
+            first_id = res["draft"]["documentId"]
+            self.assertIn(first_id, (d1, d2))
+            other_id = d2 if first_id == d1 else d1
+            self.assertTrue(any(str(other_id) in s for s in res["suggestions"]))
+
+            # 4. Switch to the other pending document by suggestion and sign it with SMS
+            _, switched = self.workflow(client, f"Дай документ #{other_id} на подпись", session="pending-test")
+            self.assertEqual(switched["draft"]["documentId"], other_id)
+            params = {"sessionId": "pending-test", "clientId": CLIENT, "documentId": other_id}
+            sms = client.post("/api/agent/request-sms", json=params).json()
+            confirmed = client.post("/api/agent/confirm-sms", json={**params, "smsCode": sms["demoSmsCode"]}).json()
+            self.assertEqual(confirmed["documentId"], other_id)
+            self.assertEqual(confirmed["status"]["id"], 17020)

@@ -259,7 +259,6 @@ private struct BundledSeedRoot: Decodable {
     var financeRevision = 0
     var backendStatusText = "Локальный контур (офлайн-база Хакатона)"
     var ollamaStatusText = "Резервный NLU-контур"
-    var whisperReady = false
     var faults = RemoteFaultConfig()
     var remoteAuditLogs: [RemoteAuditEntry] = []
 
@@ -342,15 +341,12 @@ private struct BundledSeedRoot: Decodable {
                 backendStatusText += " · Анализ и зарплата"
             }
             if let llm = health.llm, llm.configured {
-                ollamaStatusText = "LLM: \(llm.model) (\(llm.maskedKey))"
+                ollamaStatusText = "Qwen: \(llm.model)"
             } else if health.ollama.ready, let active = health.ollama.activeModel {
-                ollamaStatusText = "Ollama: \(active)"
-            } else if api.hasDirectLlmKey {
-                ollamaStatusText = "Прямой API: \(api.llmModel)"
+                ollamaStatusText = "Qwen: \(active)"
             } else {
-                ollamaStatusText = "Ключ LLM не задан → Guarded NLU"
+                ollamaStatusText = "Локальный контур · Guarded NLU"
             }
-            whisperReady = health.whisper.ready
             financeRevision += 1
             await refreshActiveClientFromBackend()
         } catch {

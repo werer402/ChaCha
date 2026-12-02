@@ -2,10 +2,8 @@ import SwiftUI
 
 struct JuryPanelView: View {
     @Bindable var bank: Bank
-    @State private var llmApiKey: String = ""
     @State private var llmBaseURL: String = "http://127.0.0.1:8081/v1"
     @State private var llmModel: String = "qwen3"
-    @State private var showKeyPlain = false
     @State private var testingLlm = false
     @State private var llmTestResult: String? = nil
     @State private var llmTestOk = false
@@ -25,7 +23,6 @@ struct JuryPanelView: View {
         .navigationTitle("Пульт жюри и Настройки")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            llmApiKey = bank.api.llmApiKey
             llmBaseURL = bank.api.llmBaseURL
             llmModel = bank.api.llmModel
             serverURL = bank.api.baseURLString
@@ -35,27 +32,6 @@ struct JuryPanelView: View {
 
     private var llmConfigSection: some View {
         Section {
-            HStack(spacing: 8) {
-                Group {
-                    if showKeyPlain {
-                        TextField("Ключ (для локального Qwen пусто)", text: $llmApiKey)
-                    } else {
-                        SecureField("Ключ (для локального Qwen пусто)", text: $llmApiKey)
-                    }
-                }
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.subheadline.monospaced())
-
-                Button {
-                    showKeyPlain.toggle()
-                } label: {
-                    Image(systemName: showKeyPlain ? "eye.slash" : "eye")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
             TextField("http://127.0.0.1:8081/v1 или http://IP_ПК:8081/v1", text: $llmBaseURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
@@ -89,12 +65,11 @@ struct JuryPanelView: View {
         } header: {
             Text("Локальный Qwen (ноутбук или ПК в сети)")
         } footer: {
-            Text("Сначала подключите FastAPI-сервер ниже. Можно указать 127.0.0.1:8081/v1 (на том же ноутбуке) или адрес другого ПК в локальной сети (например http://192.168.1.50:8081/v1) и модель qwen3-8b / qwen3-14b. Ключ не нужен.")
+            Text("Сначала подключите FastAPI-сервер ниже. Укажите 127.0.0.1:8081/v1 (на том же ноутбуке) или адрес другого ПК в локальной сети (например http://192.168.1.50:8081/v1) и модель qwen3-8b / qwen3-14b.")
         }
     }
 
     private func saveAndVerifyLlm() {
-        bank.api.llmApiKey = llmApiKey
         bank.api.llmBaseURL = llmBaseURL
         bank.api.llmModel = llmModel
         llmTestResult = nil
@@ -146,9 +121,6 @@ struct JuryPanelView: View {
                 checkingServer = true
                 Task {
                     await bank.syncBackendHealthAndData()
-                    if bank.isBackendConnected && bank.api.hasDirectLlmKey {
-                        _ = try? await bank.api.pushLlmConfigToBackend()
-                    }
                     checkingServer = false
                 }
             } label: {

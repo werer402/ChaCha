@@ -154,13 +154,40 @@ class BankStore:
         with self._lock:
             return copy.deepcopy(list(self.clients.values()))
 
-    def get_client(self, client_id: int) -> dict[str, Any]:
+    def resolve_account(self, client_id: int, account: str | None = None, *, required: bool = True) -> str | None:
+        with self._lock:
+            client = self.clients.get(client_id)
+            if not client:
+                raise BankApiError(404, "Not Found", f"Клиент с id={client_id} не найден")
+            numbers = client.get("accounts", [])
+            if account is None:
+                if numbers:
+                    account = numbers[0]
+                elif not required:
+                    return None
+            if account not in numbers or self.accounts.get(account, {}).get("clientId") != client_id:
+                raise BankApiError(403, "Forbidden", "Этот счёт недоступен для текущего клиента.")
+            return account
+
+    @staticmethod
+    def _document_account(document: dict) -> str | None:
+        return next((attr["value"] for attr in document["attributes"]
+                     if attr["enumName"] == "COMMON_COLUMNS_CUSTOMER_ACCOUNT"), None)
+
+    def _check_document_account(self, document: dict, account: str | None) -> None:
+        if account is not None and self._document_account(document) != account:
+            raise BankApiError(403, "Forbidden", "Документ недоступен для текущего счёта.")
+
+    def get_client(self, client_id: int, account: str | None = None) -> dict[str, Any]:
         self.check_fault("clients")
         with self._lock:
             client = self.clients.get(client_id)
             if not client:
                 raise BankApiError(404, "Not Found", f"Клиент с id={client_id} не найден")
-            return copy.deepcopy(client)
+            result = copy.deepcopy(client)
+            if account is not None:
+                result["accounts"] = [self.resolve_account(client_id, account)]
+            return result
 
     def get_balance(self, account_number: str) -> dict[str, Any]:
         self.check_fault("balance")
@@ -188,7 +215,8 @@ class BankStore:
                 "balance": acc["balance"],
             }
 
-    def finance_activity(self, client_id: int, today: dt.date, start: dt.date, end: dt.date) -> dict:
+    def finance_activity(self, client_id: int, today: dt.date, start: dt.date, end: dt.date,
+                         account: str | None = None) -> dict:
         self.check_fault("documents")
         with self._lock:
             client = self.get_client(client_id)
@@ -196,6 +224,10 @@ class BankStore:
             paid = {doc["payroll"]["period"]: doc["payroll"] for doc in documents
                     if "payroll" in doc and doc["status"]["id"] == 17020}
             events = finance_calendar(client, start, end, today, paid)
+            if account is not None:
+                self.resolve_account(client_id, account)
+                events = [event for event in events if event["account"] == account]
+                documents = [doc for doc in documents if self._document_account(doc) == account]
             unsigned = 0
             for doc in documents:
                 attrs = {item["enumName"]: item["value"] for item in doc["attributes"]}
@@ -218,9 +250,9 @@ class BankStore:
                         "kind": "actual",
                     })
             return {"events": sorted(events, key=lambda event: event["date"]),
-                    "reserve": profile(client_id).get("reserve"), "unsigned": unsigned}
+                    "reserve": profile(client_id).get("reserve") if account is None else None, "unsigned": unsigned}
 
-    def preview_payroll(self, client_id: int, period: dt.date, account: str | None) -> dict:
+    def preview_payroll(self, client_id: int, period: dt.date, account: str | None, *, scoped: bool = False) -> dict:
         self.check_fault("documents")
         with self._lock:
             client = self.get_client(client_id)
@@ -235,16 +267,19 @@ class BankStore:
                 raise BankApiError(404, "Not Found", "Для этой организации нет зарплатной ведомости. Нужен список сотрудников, суммы начислений и реквизиты.")
             paid = next((doc for doc in self.documents.get(client_id, [])
                          if doc.get("payroll", {}).get("period") == preview["period"] and doc["status"]["id"] == 17020), None)
+            if scoped and paid and self._document_account(paid) != account:
+                raise BankApiError(409, "Conflict", "Ведомость за этот месяц недоступна с текущего счёта.")
             if paid:
                 preview = copy.deepcopy(paid["payroll"])
             return dict(preview, available=self.get_balance(preview["account"])["balance"],
                         paidDocumentId=paid["id"] if paid else None)
 
-    def prepare_payroll(self, client_id: int, session_id: str, period: dt.date, account: str | None, today: dt.date) -> dict:
+    def prepare_payroll(self, client_id: int, session_id: str, period: dt.date, account: str | None, today: dt.date,
+                        *, scoped: bool = False) -> dict:
         if period > month_start(today):
             raise BankApiError(422, "Unprocessable Entity", "Для будущего месяца доступен расчёт. Отправить ведомость можно в расчётном месяце.")
         with self._lock:
-            preview = self.preview_payroll(client_id, period, account)
+            preview = self.preview_payroll(client_id, period, account, scoped=scoped)
             if preview["paidDocumentId"]:
                 return preview
             existing = next((doc for doc in self.documents.get(client_id, [])
@@ -256,7 +291,8 @@ class BankStore:
             if decimal.Decimal(preview["available"]) < decimal.Decimal(preview["net"]):
                 raise BankApiError(422, "Unprocessable Entity",
                                    f"На выбранном счёте {preview['available']} BYN, к выплате {preview['net']} BYN. Выберите другой счёт или пополните баланс.")
-            doc_id = self.create_document(client_id, doc_type="PAYROLL_REGISTRY", service_type="MOBILE_CLIENT", creator_id=30700047)
+            doc_id = self.create_document(client_id, doc_type="PAYROLL_REGISTRY", service_type="MOBILE_CLIENT",
+                                          creator_id=30700047, account=preview["account"])
             document = self.documents[client_id][0]
             attrs = {item["enumName"]: item["value"] for item in document["attributes"]}
             attrs.update(COMMON_COLUMNS_CUSTOMER_ACCOUNT=preview["account"],
@@ -268,11 +304,12 @@ class BankStore:
             document["payrollSession"] = session_id
             return dict(preview, documentId=doc_id)
 
-    def payroll_view(self, client_id: int, document_id: int, session_id: str) -> dict | None:
+    def payroll_view(self, client_id: int, document_id: int, session_id: str, account: str | None = None) -> dict | None:
         with self._lock:
             doc = next((item for item in self.documents.get(client_id, []) if item["id"] == document_id), None)
             if not doc or doc.get("payrollSession") != session_id:
                 return None
+            self._check_document_account(doc, account)
             return dict(copy.deepcopy(doc["payroll"]), documentId=document_id, statusId=doc["status"]["id"])
 
     def list_counterparties(
@@ -312,6 +349,7 @@ class BankStore:
         is_favorite: bool | None = None,
         limit: int = 20,
         offset: int = 0,
+        account: str | None = None,
     ) -> list[dict[str, Any]]:
         self.check_fault("documents")
         if date_from and date_to and date_from > date_to:
@@ -322,7 +360,11 @@ class BankStore:
         with self._lock:
             if client_id not in self.clients:
                 raise BankApiError(404, "Not Found", f"Клиент с id={client_id} не найден")
-            docs = copy.deepcopy(self.documents.get(client_id, []))
+            docs = self.documents.get(client_id, [])
+            if account is not None:
+                self.resolve_account(client_id, account)
+                docs = [doc for doc in docs if self._document_account(doc) == account]
+            docs = copy.deepcopy(docs)
 
         if doc_type:
             docs = [d for d in docs if d.get("docType") == doc_type]
@@ -342,19 +384,21 @@ class BankStore:
         return page
 
     def create_document(
-        self, client_id: int, *, doc_type: str, service_type: str, creator_id: int
+        self, client_id: int, *, doc_type: str, service_type: str, creator_id: int, account: str | None = None
     ) -> int:
         self.check_fault("documents")
         with self._lock:
             client = self.clients.get(client_id)
             if not client:
                 raise BankApiError(404, "Not Found", f"Клиент с id={client_id} не найден")
+            if account is not None:
+                self.resolve_account(client_id, account)
             doc_id = self._next_doc_id
             self._next_doc_id += 1
             doc_num = str(self._next_doc_num)
             self._next_doc_num += 1
             today_str = bank_today().strftime("%d.%m.%Y")
-            default_acc = client["accounts"][0] if client.get("accounts") else ""
+            default_acc = account if account is not None else next(iter(client.get("accounts", [])), "")
 
             new_doc = {
                 "id": doc_id,
@@ -392,6 +436,7 @@ class BankStore:
         *,
         is_favorite: bool | None,
         attributes: list[dict[str, Any]],
+        account: str | None = None,
     ) -> dict[str, Any]:
         self.check_fault("documents")
         seen_names: set[str] = set()
@@ -413,6 +458,7 @@ class BankStore:
                     404, "Not Found", f"Документ id={document_id} у клиента {client_id} не найден"
                 )
 
+            self._check_document_account(doc, account)
             if "payroll" in doc:
                 raise BankApiError(409, "Conflict", "Реквизиты зарплатной ведомости зафиксированы. Подготовьте новый черновик.")
             cur_status_id = doc["status"]["id"]
@@ -428,6 +474,8 @@ class BankStore:
             for item in attributes:
                 val = item.get("value")
                 attr_dict[item["enumName"]] = None if val == "" else val
+            if account is not None and attr_dict.get("COMMON_COLUMNS_CUSTOMER_ACCOUNT") != account:
+                raise BankApiError(403, "Forbidden", "Нельзя менять счёт списания в текущем чате.")
 
             # Business & format validations -> 422 Unprocessable Entity
             amt_raw = attr_dict.get("COMMON_COLUMNS_AMOUNT")
@@ -495,7 +543,8 @@ class BankStore:
             return f"+{digits[:3]} ({digits[3:5]}) ***-{digits[-4:-2]}-{digits[-2:]}"
         return f"*** {digits[-4:]}" if len(digits) >= 8 else "****"
 
-    def request_sms_otp(self, client_id: int, document_id: int, *, phone: str | None = None, reject_active: bool = False, session_id: str | None = None) -> OtpRecord:
+    def request_sms_otp(self, client_id: int, document_id: int, *, phone: str | None = None, reject_active: bool = False,
+                        session_id: str | None = None, account: str | None = None) -> OtpRecord:
         self.check_fault("sign")
         with self._lock:
             client = self.clients.get(client_id)
@@ -507,6 +556,7 @@ class BankStore:
                 raise BankApiError(
                     404, "Not Found", f"Документ id={document_id} у клиента {client_id} не найден"
                 )
+            self._check_document_account(doc, account)
             if "payroll" in doc and doc["payrollSession"] != session_id:
                 raise BankApiError(403, "Forbidden", "Откройте ведомость в сессии, в которой она была подготовлена.")
             if doc["status"]["id"] != 17010:
@@ -533,11 +583,12 @@ class BankStore:
             if issued is None or self.otp_codes.get(document_id) is issued:
                 self.otp_codes.pop(document_id, None)
 
-    def cancel_draft(self, client_id: int, document_id: int) -> bool:
+    def cancel_draft(self, client_id: int, document_id: int, account: str | None = None) -> bool:
         with self._lock:
             doc = next((item for item in self.documents.get(client_id, []) if item["id"] == document_id), None)
             if not doc or doc["status"]["id"] not in (17001, 17010):
                 return False
+            self._check_document_account(doc, account)
             self.otp_codes.pop(document_id, None)
             doc["status"] = {"id": 17060, "name": "Отменён", "businessDescription": "Черновик отозван клиентом."}
             return True
@@ -565,6 +616,7 @@ class BankStore:
         signature: str,
         certificate_serial: str | None = None,
         session_id: str | None = None,
+        account: str | None = None,
     ) -> dict[str, Any]:
         self.check_fault("sign")
         with self._lock:
@@ -577,6 +629,7 @@ class BankStore:
                     404, "Not Found", f"Документ id={document_id} у клиента {client_id} не найден"
                 )
 
+            self._check_document_account(doc, account)
             payroll = doc.get("payroll")
             if payroll and (doc["payrollSession"] != session_id or sign_type != "OTP_SMS"):
                 raise BankApiError(403, "Forbidden", "Ведомость можно подтвердить по SMS в сессии, где она была подготовлена.")

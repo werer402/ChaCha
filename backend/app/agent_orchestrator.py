@@ -17,12 +17,16 @@ from typing import Any
 import httpx
 
 from .audit import AuditLogger
+from .bank_store import BankApiError
 from .document_templates import TEMPLATES, template_fields
 from .input_validation import classify_non_banking_input
 from .finance_data import bank_today
 from .finance_workflows import AnalysisQuery, analysis_turn, report_days, route_finance
 from .progress import PlanTracker, progress
-from .payment_input import PAYMENT_QUERY, resolve_payee, split_payment
+from .payment_input import (
+    CURRENCY_ERROR, PAYMENT_QUERY, REPEAT_PAYMENT_QUERY, requests_other_account, resolve_payee,
+    split_payment, unsupported_currency,
+)
 from .llm_config import LlmConfigStore, is_private_or_loopback_host
 from .llm_react_agent import run_react_turn
 from .schemas import (
@@ -44,12 +48,17 @@ PENDING_DOCS_QUERY = re.compile(
 )
 
 DEMO_JWT = "Bearer chacha-local- contour-jwt"
+BALANCE_QUERY = re.compile(
+    r"\b(?:баланс\w*|остат(?:ок|ка|ке|ки|ков)|сколько\s+(?:(?:у\s+меня|сейчас)\s+)?(?:денег|средств|доступно)"
+    r"|как(?:ая|ую)\s+сумм\w*.{0,35}\b(?:доступн\w*|на\s+.{0,15}сч[её]т\w*)|счета)\b", re.I
+)
 
 
 @dataclass
 class SessionContext:
     session_id: str
     client_id: int
+    account: str | None
     last_trace: ExecutionTrace | None = None
     pending_draft: AgentDraftCard | None = None
     pending_payroll_id: int | None = None
@@ -212,10 +221,33 @@ def planner_allowed(address: str) -> bool:
 class BankInternalClient:
     """Calls Mock Bank API over real ASGI HTTP transport so every call has real headers, status codes, and audit logs."""
 
-    def __init__(self, asgi_app: Any, session_id: str, trace: ExecutionTrace) -> None:
+    def __init__(self, asgi_app: Any, session_id: str, trace: ExecutionTrace, *, scope: SessionContext | None = None) -> None:
         self.asgi_app = asgi_app
         self.session_id = session_id
         self.trace = trace
+        self.scope = scope
+
+    def _scoped_params(self, method: str, path: str, params: dict[str, Any] | None) -> dict[str, Any] | None:
+        if self.scope is None:
+            return params
+        account = self.scope.account
+        if account is None:
+            raise BankApiError(403, "Forbidden", "Для банковских операций нужен открытый счёт.")
+        prefix = f"/api/v1/clients/{self.scope.client_id}"
+        if method == "GET" and path in (f"/api/v1/accounts/{account}/balance", f"{prefix}/counterparties"):
+            return params
+        if (
+            (method == "GET" and path in (prefix, f"{prefix}/documents", f"{prefix}/finance-activity", f"{prefix}/payroll"))
+            or (method == "POST" and path in (f"{prefix}/documents", f"{prefix}/payroll"))
+            or (method == "PATCH" and re.fullmatch(rf"{prefix}/documents/[0-9]+", path))
+        ):
+            scoped = dict(params or {})
+            if scoped.get("account") in (None, account):
+                scoped["account"] = account
+                if path == f"{prefix}/payroll":
+                    scoped["scoped"] = True
+                return scoped
+        raise BankApiError(403, "Forbidden", "Агенту доступен только счёт, выбранный для текущего чата.")
 
     async def request(
         self,
@@ -236,29 +268,34 @@ class BankInternalClient:
             headers["X-Idempotency-Key"] = str(uuid.uuid4())
 
         t0 = time.perf_counter()
-        transport = httpx.ASGITransport(app=self.asgi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
-            resp = await client.request(method, path, params=params, json=json_body, headers=headers)
+        try:
+            params = self._scoped_params(method, path, params)
+        except BankApiError as error:
+            status, data = error.status_code, {"message": error.message}
+        else:
+            transport = httpx.ASGITransport(app=self.asgi_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
+                resp = await client.request(method, path, params=params, json=json_body, headers=headers)
+            status = resp.status_code
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {"raw": resp.text}
         dur_ms = round((time.perf_counter() - t0) * 1000, 2)
 
-        try:
-            data = resp.json()
-        except Exception:
-            data = {"raw": resp.text}
-
-        summary = f"{method} {path} → {resp.status_code}"
+        summary = f"{method} {path} → {status}"
         self.trace.apiCalls.append(
             ApiCallTrace(
                 step=len(self.trace.apiCalls) + 1,
                 method=method,
                 path=path,
                 requestId=req_id,
-                statusCode=resp.status_code,
+                statusCode=status,
                 durationMs=dur_ms,
                 summary=summary,
             )
         )
-        return resp.status_code, data, req_id
+        return status, data, req_id
 
 
 class AgentOrchestrator:
@@ -283,11 +320,18 @@ class AgentOrchestrator:
         self.demo_date = dt.date.fromisoformat(demo_date) if demo_date else None
         self.sessions: dict[str, SessionContext] = {}
 
-    def get_session(self, session_id: str, client_id: int) -> SessionContext:
+    def get_session(self, session_id: str, client_id: int, account: str | None = None, *,
+                    create: bool = True) -> SessionContext:
         ctx = self.sessions.get(session_id)
-        if ctx is None or ctx.client_id != client_id:
-            ctx = SessionContext(session_id=session_id, client_id=client_id)
-            self.sessions[session_id] = ctx
+        if ctx is not None:
+            if ctx.client_id != client_id or (account is not None and account != ctx.account):
+                raise BankApiError(403, "Forbidden", "Для другого счёта или клиента откройте новый чат.")
+            return ctx
+        if not create:
+            raise BankApiError(409, "Conflict", "Откройте платёж в чате, в котором он был подготовлен.")
+        account = self.asgi_app.state.bank_store.resolve_account(client_id, account, required=False)
+        ctx = SessionContext(session_id=session_id, client_id=client_id, account=account)
+        self.sessions[session_id] = ctx
         return ctx
 
     async def ollama_status(self) -> dict[str, Any]:
@@ -390,15 +434,15 @@ class AgentOrchestrator:
     async def handle_chat(
         self, *, session_id: str, client_id: int, message: str, preferred_account: str | None = None,
     ) -> AgentChatResponse:
-        ctx = self.get_session(session_id, client_id)
+        ctx = self.get_session(session_id, client_id, preferred_account)
         async with ctx.turn_lock:
-            return await self._handle_turn(ctx, message, preferred_account)
+            return await self._handle_turn(ctx, message, ctx.account)
 
     async def _handle_turn(self, ctx: SessionContext, message: str, preferred_account: str | None) -> AgentChatResponse:
         text = message.strip()
         session_id, client_id = ctx.session_id, ctx.client_id
         trace = ExecutionTrace(intent="unknown", engine="local-contour")
-        bank = BankInternalClient(self.asgi_app, session_id, trace)
+        bank = BankInternalClient(self.asgi_app, session_id, trace, scope=ctx)
 
         self.audit.log(
             "INTENT_RECEIVED",
@@ -409,6 +453,27 @@ class AgentOrchestrator:
         )
 
         lower = text.lower()
+        if ctx.account is None:
+            trace.intent = "no_account"
+            trace.decisionReason = "Открытых счетов нет. Доступна справка по приложению."
+            plan = PlanTracker("Справка", [("account", "Проверяю доступные функции")])
+            plan.done("account", "Справка доступна")
+            return AgentChatResponse(
+                sessionId=session_id, clientId=client_id, trace=trace, tag="Справка", tagStyle="info",
+                reply="Привет! Могу подсказать, как начать работу. Открыть расчётный счёт можно в разделе «Продукты». "
+                      "После открытия счёта здесь будут доступны баланс, история операций, прогноз и подготовка платежей.",
+                planTitle=plan.title, plan=plan.to_plan_steps(), steps=plan.to_step_labels(),
+            )
+        if requests_other_account(text, ctx.account):
+            trace.intent = "account_access_denied"
+            trace.decisionReason = "Запрошен счёт за пределами текущего чата."
+            plan = PlanTracker("Проверка выбранного счёта", [("account", "Проверяю доступ к счёту")])
+            plan.warn("account", "Агенту доступен только счёт этого чата")
+            return AgentChatResponse(
+                sessionId=session_id, clientId=client_id, trace=trace, tag="Выбранный счёт", tagStyle="warning",
+                reply="В этом чате доступен только выбранный счёт. Чтобы работать с другим своим счётом, выберите его и откройте новый чат.",
+                planTitle=plan.title, plan=plan.to_plan_steps(), steps=plan.to_step_labels(),
+            )
         has_active_draft = bool(ctx.pending_draft and ctx.pending_draft.status in ("waiting", "sms_sent"))
 
         # 0a. Security bypass / prompt injection & natural gibberish/off-topic/smalltalk validation
@@ -464,7 +529,7 @@ class AgentOrchestrator:
         if ctx.pending_payroll_id and re.fullmatch(r"(?:нет|отмена|отмени|стоп|не надо)[.! ]*", lower):
             payroll_id = ctx.pending_payroll_id
             ctx.pending_payroll_id = None
-            if self.asgi_app.state.bank_store.cancel_draft(client_id, payroll_id):
+            if self.asgi_app.state.bank_store.cancel_draft(client_id, payroll_id, ctx.account):
                 trace.intent = "payroll_cancelled"
                 trace.decisionReason = "Черновик отменён до ввода SMS-кода."
                 ctx.last_trace = trace
@@ -473,14 +538,24 @@ class AgentOrchestrator:
                 return AgentChatResponse(sessionId=session_id, clientId=client_id, trace=trace,
                                          reply=f"Ведомость #{payroll_id} отменена. Списаний по ней не было.")
         if ctx.pending_payroll_id and re.fullmatch(r"(?:да|подтверждаю|отправляй|согласен)[.! ]*", lower):
-            payroll = self.asgi_app.state.bank_store.payroll_view(client_id, ctx.pending_payroll_id, session_id)
+            payroll = self.asgi_app.state.bank_store.payroll_view(client_id, ctx.pending_payroll_id, session_id, ctx.account)
             if payroll and payroll["statusId"] == 17010:
                 trace.intent = "payroll_sms_required"
                 trace.decisionReason = "Для зарплатной ведомости требуется одноразовый код."
                 return AgentChatResponse(sessionId=session_id, clientId=client_id, trace=trace, payroll=payroll,
                                          reply="Откройте ведомость, проверьте сумму и подтвердите отправку кодом из SMS.")
 
-        finance = await route_finance(ctx, bank, trace, text, preferred_account, self.demo_date or bank_today())
+        template_request = bool(TEMPLATE_QUERY.search(text))
+        pending_docs_request = bool(PENDING_DOCS_QUERY.search(text)) and not template_request
+        repeat_request = bool(REPEAT_PAYMENT_QUERY.search(text))
+        payment_request = bool(PAYMENT_QUERY.search(text)) and not pending_docs_request
+        foreign_payment = (
+            (payment_request or repeat_request or ctx.awaiting_slot in ("payment_details", "repeat_counterparty"))
+            and unsupported_currency(text)
+        )
+        finance = None if foreign_payment else await route_finance(
+            ctx, bank, trace, text, preferred_account, self.demo_date or bank_today()
+        )
         if finance is not None:
             ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": finance.reply}])
             return finance
@@ -512,13 +587,19 @@ class AgentOrchestrator:
                 reply="Для расчёта налогов нужны налоговый режим, отчётный период, данные об облагаемых доходах и расходах, а также уплаченные авансы. В банковском API этих данных нет. Укажите режим и период или приложите налоговые данные.",
             )
 
-        template_request = bool(TEMPLATE_QUERY.search(text))
-        pending_docs_request = bool(PENDING_DOCS_QUERY.search(text)) and not template_request
-        repeat_request = bool(re.search(r"^(?:повтори(?:те)?|продублируй(?:те)?|такой\s+же\s+плат[её]ж)", lower))
-        payment_request = bool(PAYMENT_QUERY.search(text)) and not pending_docs_request
-        if payment_request and not lower.startswith("не ") and ctx.pending_draft:
+        negated_payment = payment_request and bool(re.match(r"^(?:пожалуйста[,\s]+)?не\s+", lower))
+        if foreign_payment and (repeat_request or ctx.awaiting_slot == "repeat_counterparty"):
+            trace.intent = "unsupported_currency"
+            trace.decisionReason = CURRENCY_ERROR
+            plan = PlanTracker("Проверка суммы", [("currency", "Проверяю валюту платежа")])
+            plan.warn("currency", CURRENCY_ERROR)
+            return AgentChatResponse(
+                sessionId=session_id, clientId=client_id, trace=trace, tag="Валюта", tagStyle="warning",
+                reply=CURRENCY_ERROR, planTitle=plan.title, plan=plan.to_plan_steps(), steps=plan.to_step_labels(),
+            )
+        if payment_request and not negated_payment and not foreign_payment and ctx.pending_draft:
             old_id = ctx.pending_draft.documentId
-            cancelled = self.asgi_app.state.bank_store.cancel_draft(client_id, old_id)
+            cancelled = self.asgi_app.state.bank_store.cancel_draft(client_id, old_id, ctx.account)
             ctx.pending_draft = None
             if cancelled:
                 self.audit.log(
@@ -584,7 +665,7 @@ class AgentOrchestrator:
                     ],
                 )
                 plan.start("cancel")
-                if not self.asgi_app.state.bank_store.cancel_draft(client_id, doc_id):
+                if not self.asgi_app.state.bank_store.cancel_draft(client_id, doc_id, ctx.account):
                     plan.warn("cancel", "Статус документа уже изменился")
                     return AgentChatResponse(
                         sessionId=session_id,
@@ -656,7 +737,7 @@ class AgentOrchestrator:
                     tagStyle="warning",
                 )
 
-        if re.match(r"^не\s+", lower) and payment_request:
+        if negated_payment:
             plan = PlanTracker("Проверка команды", [("stop", "Платёж отменён по отрицанию в запросе")])
             plan.done("stop", "Черновик не создавался")
             trace.intent = "negated_payment"
@@ -719,7 +800,8 @@ class AgentOrchestrator:
             )
 
         # 3. Handle continuation of multi-turn slot-filling if awaiting_slot is active
-        if ctx.awaiting_slot and not template_request and not pending_docs_request and not re.search(r"\b(хватит|прогноз|баланс|остат\w*|покажи|найди|история|повтори)\b", lower):
+        if (ctx.awaiting_slot and not template_request and not pending_docs_request and not BALANCE_QUERY.search(text)
+                and not re.search(r"\b(хватит|прогноз|покажи|найди|история|повтори)\b", lower)):
             slot_mode = ctx.awaiting_slot
             if slot_mode == "search_counterparty":
                 ctx.awaiting_slot = None
@@ -741,14 +823,11 @@ class AgentOrchestrator:
                 ctx.last_trace = resp.trace
                 ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
                 return resp
-            # For llm_payment_followup / llm_search_followup: clear only if LLM is unavailable, otherwise pass to ReAct loop
-            if not (self.llm_config.configured and planner_allowed(self.llm_config.base_url)):
-                ctx.awaiting_slot = None
-
         # 4. Full ReAct agent for larger local Qwen models (>=7B / CHACHA_LLM_REACT=1) or external frontier models
-        if self.llm_config.prefers_react_loop and planner_allowed(self.llm_config.base_url) and not template_request and not pending_docs_request:
+        if (self.llm_config.prefers_react_loop and planner_allowed(self.llm_config.base_url)
+                and not (template_request or pending_docs_request or foreign_payment)):
             try:
-                react_resp = await run_react_turn(
+                react_planned = await run_react_turn(
                     llm_config=self.llm_config,
                     bank_client=bank,
                     ctx=ctx,
@@ -756,17 +835,28 @@ class AgentOrchestrator:
                     audit=self.audit,
                     user_message=text,
                     preferred_account=preferred_account,
+                    payment_requested=payment_request or repeat_request,
                 )
-                if react_resp is not None:
-                    ctx.last_trace = react_resp.trace
-                    ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": react_resp.reply}])
-                    return react_resp
             except Exception:
-                pass
+                react_planned = False
+            if react_planned:
+                # The model can propose a route. The bank workflows own all replies and draft values.
+                trace.engine = f"openai-compatible ({self.llm_config.model})"
+                resp = await self._route_deterministic(text, bank, ctx, trace, preferred_account)
+                ctx.last_trace = resp.trace
+                ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
+                return resp
 
         # 5. Local Qwen tool selection + verified banking executors (zero-hallucination, fast)
-        ollama_plan = None if pending_docs_request else await self._try_ollama_tool_plan(text, ctx)
-        if pending_docs_request:
+        balance_request = (
+            not (template_request or pending_docs_request or repeat_request or payment_request or foreign_payment)
+            and bool(BALANCE_QUERY.search(text))
+        )
+        ollama_plan = None if pending_docs_request or foreign_payment or balance_request else await self._try_ollama_tool_plan(text, ctx)
+        if balance_request:
+            trace.engine = "guarded-nlu-router"
+            resp = await self._exec_forecast_or_balance(bank, ctx, trace, forecast=False, preferred_account=preferred_account)
+        elif pending_docs_request:
             trace.engine = "guarded-nlu-router"
             resp = await self._exec_pending_documents(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
         elif template_request and (ollama_plan is None or ollama_plan[0] != "fill_document_templates"):
@@ -788,120 +878,9 @@ class AgentOrchestrator:
             trace.engine = "guarded-nlu-router"
             resp = await self._route_deterministic(text, bank, ctx, trace, preferred_account)
 
-        # 6. Natural response synthesis via Qwen:
-        #    - Small local models (<7B): synthesize conversational/context follow-ups ("и что?", "подробнее", open questions)
-        #      while keeping structured financial arithmetic 100% distortion-free and fast (~0.5s).
-        #    - Larger models (>=7B) or explicit CHACHA_LLM_POLISH=1: also naturally rephrase analytical answers.
-        polish_intents = {"general_help"}
-        if self.llm_config.prefers_react_loop or os.getenv("CHACHA_LLM_POLISH", "").lower() in {"1", "true", "on"}:
-            polish_intents |= {"cashflow_forecast", "check_balance", "search_transactions", "ambiguous_payment_request", "list_counterparties"}
-        if (
-            self.llm_config.configured
-            and planner_allowed(self.llm_config.base_url)
-            and resp.trace.intent in polish_intents
-            and not resp.charts
-            and not template_request
-        ):
-            polished = await self._polish_reply_with_llm(text, ctx, resp)
-            if polished:
-                resp.reply = polished
-                if resp.trace.engine == "guarded-nlu-router":
-                    resp.trace.engine = f"openai-compatible ({self.llm_config.model})"
-
         ctx.last_trace = resp.trace
         ctx.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": resp.reply}])
         return resp
-
-    async def _polish_reply_with_llm(
-        self,
-        user_text: str,
-        ctx: SessionContext,
-        resp: AgentChatResponse,
-    ) -> str | None:
-        """Let Qwen craft a natural, context-aware Russian reply grounded strictly in verified API facts."""
-        if resp.draft is not None:
-            return None
-        facts_block = "\n".join(f"- {f}" for f in resp.trace.facts) or "- Нет дополнительных API-фактов"
-        assumptions_block = "\n".join(f"- {a}" for a in resp.trace.assumptions) or "- Нет"
-        gaps_block = "\n".join(f"- {g}" for g in resp.trace.gaps) or "- Нет"
-
-        system_prompt = (
-            "Ты — СберЧад, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
-            "Сформулируй естественный, понятный и лаконичный ответ на русском языке именно на вопрос пользователя, "
-            "опираясь СТРОГО на проверенные факты из банковского API ниже.\n"
-            "Правила:\n"
-            "1. Отвечай прямо на вопрос пользователя: если просят «динамику кошелька» или «план расходов» — разбери структуру расходов и прогноз; "
-            "если это реплика в контексте («и что?», «подробнее») — оттолкнись от истории диалога.\n"
-            "2. Пиши живым человеческим языком без канцелярита («по этому сценарию», «ЭПД PAYDOCBY», «согласно АБС»).\n"
-            "3. НИКОГДА не придумывай новые суммы, даты, счета или контрагентов — бери числа только из блока ФАКТЫ и БАЗОВЫЙ ОТВЕТ.\n"
-            "4. Сохраняй точные ключевые суммы (в BYN) и номера документов (#...) из данных.\n"
-            "5. Если в данных есть допущения или пробелы (например, нет календаря налогов/аренды) — кратко и по-человечески упомяни это в конце.\n"
-            "6. Отвечай кратко (3–8 строк, можно использовать аккуратные пункты и **жирный** для главных цифр). Не пиши заголовок «Ответ:»."
-        )
-
-        # For conversational follow-ups ("и что?", "подробнее"), let Qwen answer naturally using dialog history without repeating the canned profile card
-        if resp.trace.intent == "general_help" and ctx.history:
-            system_prompt = (
-                "Ты — СберЧад, живой и внимательный финансовый помощник предпринимателя в бизнес-банке.\n"
-                "Пользователь написал короткую реплику в продолжение диалога (например, «и что?», «подробнее», «что посоветуешь?»).\n"
-                "Ответь естественно, по-человечески и строго по контексту предыдущих сообщений (2–4 коротких предложения на русском).\n"
-                "НЕ выдумывай новые цифры, счета или платежи — опирайся только на то, что уже обсуждалось в диалоге, и предложи 1–2 конкретных полезных следующих шага."
-            )
-            messages = [{"role": "system", "content": system_prompt}]
-            for h in ctx.history[-4:]:
-                messages.append({"role": h.get("role", "user"), "content": (h.get("content") or "")[:600]})
-            messages.append({"role": "user", "content": user_text})
-        else:
-            messages = [{"role": "system", "content": system_prompt}]
-            for h in ctx.history[-4:]:
-                messages.append({"role": h.get("role", "user"), "content": (h.get("content") or "")[:450]})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"Запрос пользователя: {user_text}\n"
-                        f"Сценарий: {resp.trace.intent}\n\n"
-                        f"ПРОВЕРЕННЫЕ ФАКТЫ API:\n{facts_block}\n\n"
-                        f"ДОПУЩЕНИЯ:\n{assumptions_block}\n\n"
-                        f"ПРОБЕЛЫ ДАННЫХ:\n{gaps_block}\n\n"
-                        f"БАЗОВЫЙ ОТВЕТ (ориентир по точным цифрам):\n{resp.reply}"
-                    ),
-                }
-            )
-
-        try:
-            raw = await self.llm_config.chat_completion(messages, temperature=0.35, timeout=12.0)
-        except Exception:
-            return None
-
-        cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
-        cleaned = re.sub(r"^(?:ответ|сберчад|chacha|ассистент)\s*:\s*", "", cleaned, flags=re.I).strip()
-        if len(cleaned) < 18 or len(cleaned) > 1600:
-            return None
-        # Ensure Russian output (avoid accidental Chinese/English drift on tiny models)
-        ru_chars = len(re.findall(r"[а-яёА-ЯЁ]", cleaned))
-        if ru_chars < 12 or re.search(r"[\u4e00-\u9fff]", cleaned):
-            return None
-
-        # Numeric grounding guard: ensure key document IDs and major money amounts weren't lost or mangled
-        norm_cleaned = re.sub(r"[\s\u00a0]+", "", cleaned).replace(",", ".")
-        doc_ids = re.findall(r"#(\d{5,})", resp.reply)
-        for did in doc_ids:
-            if did not in norm_cleaned:
-                return None
-
-        if resp.trace.intent in {"cashflow_forecast", "check_balance", "search_transactions"}:
-            # Extract BYN integer parts (e.g. "44 780,00 BYN" -> "44780")
-            key_amounts = [
-                re.sub(r"[\s\u00a0]+", "", m.group(1))
-                for m in re.finditer(r"(\d[\d\s\u00a0]*)(?:[.,]\d{2})\s*BYN", resp.reply)
-            ]
-            # Require at least the primary figures (total/forecast or payment amount) to appear verbatim
-            for amt in key_amounts[:2]:
-                if amt != "0" and amt not in norm_cleaned:
-                    return None
-
-        return cleaned
 
     async def _dispatch_tool(
         self,
@@ -927,7 +906,7 @@ class AgentOrchestrator:
                     re.I,
                 )
             )
-            if forecast or re.search(r"баланс|остат|сколько\s+(денег|средств|доступно)", raw_text, re.I):
+            if forecast or BALANCE_QUERY.search(raw_text):
                 return await self._exec_forecast_or_balance(
                     bank, ctx, trace, forecast=forecast, preferred_account=preferred_account, user_query=raw_text
                 )
@@ -996,7 +975,7 @@ class AgentOrchestrator:
         if not pending_docs:
             # Check if there is a pending payroll sheet waiting for SMS in this session
             if ctx.pending_payroll_id:
-                payroll = self.asgi_app.state.bank_store.payroll_view(ctx.client_id, ctx.pending_payroll_id, ctx.session_id)
+                payroll = self.asgi_app.state.bank_store.payroll_view(ctx.client_id, ctx.pending_payroll_id, ctx.session_id, ctx.account)
                 if payroll and payroll.get("statusId") == 17010:
                     plan.done("fetch", f"Найдена зарплатная ведомость #{ctx.pending_payroll_id}")
                     plan.warn("prepare", "Ожидает подтверждения по SMS")
@@ -1254,12 +1233,15 @@ class AgentOrchestrator:
                 bank, ctx, trace, raw_text=text, preferred_account=preferred_account
             )
 
-        if re.search(r"\b(повтор\w*|продублир\w*|такой\s+же\s+плат[её]ж)\b", lower):
+        if REPEAT_PAYMENT_QUERY.search(text):
             amt_m = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*(?:byn|бел|руб|р\b)", lower)
             ov_dec = decimal.Decimal(amt_m.group(1).replace(",", ".")) if amt_m else None
             return await self._exec_repeat_payment(
                 bank, ctx, trace, counterparty_hint=text, override_amount=ov_dec, preferred_account=preferred_account
             )
+
+        if PAYMENT_QUERY.search(text):
+            return await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
 
         if re.search(
             r"(хватит\s+ли|до\s+конца\s+месяца|прогноз|кассов\w*\s+разрыв|динамик\w*|кошел\w*|расход\w*\s+и\s+доход\w*|доход\w*\s+и\s+расход\w*|движен\w*\s+(?:средств|денег)|план\w*.*(?:расход|доход)|анализ\w*.*(?:расход|доход|кошел|счет))",
@@ -1269,13 +1251,10 @@ class AgentOrchestrator:
                 bank, ctx, trace, forecast=True, preferred_account=preferred_account, user_query=text
             )
 
-        if re.search(r"\b(баланс|остат\w*\s+на\s+сч|сколько\s+денег|сколько\s+средств|счета)\b", lower):
+        if BALANCE_QUERY.search(text):
             return await self._exec_forecast_or_balance(
                 bank, ctx, trace, forecast=False, preferred_account=preferred_account, user_query=text
             )
-
-        if PAYMENT_QUERY.search(text):
-            return await self._exec_create_payment(bank, ctx, trace, raw_text=text, preferred_account=preferred_account)
 
         if re.search(r"\b(реквизит\w*\s+контрагент|список\s+контрагент|мои\s+контрагент|какой\s+унп|какие\s+контрагент)\b", lower):
             return await self._exec_list_counterparties(bank, ctx, trace, query=text)
@@ -1857,8 +1836,6 @@ class AgentOrchestrator:
 
         raw_text = re.sub(r"^(?:нет[, ]+|лучше\s+)", "", raw_text, flags=re.I)
         recipient, amount, purpose, amount_error = split_payment(raw_text)
-        if re.search(r"\b(?:usd|eur|rub|доллар\w*|евро)\b|[€$]", raw_text, re.I):
-            amount_error = "Этот сценарий поддерживает переводы в BYN. Укажите сумму в BYN."
         if recipient:
             ctx.partial_recipient = recipient
         if purpose:
@@ -2060,7 +2037,7 @@ class AgentOrchestrator:
             status="waiting",
         )
         if ctx.pending_draft and ctx.pending_draft.documentId != draft_card.documentId:
-            self.asgi_app.state.bank_store.cancel_draft(ctx.client_id, ctx.pending_draft.documentId)
+            self.asgi_app.state.bank_store.cancel_draft(ctx.client_id, ctx.pending_draft.documentId, ctx.account)
         ctx.pending_draft = draft_card
 
         trace.facts.append(
@@ -2079,7 +2056,7 @@ class AgentOrchestrator:
             clientId=ctx.client_id,
             reply=(
                 f"Подготовил черновик платежа **#{doc_id}** для **{cp_name}** на **{_fmt_money(amount_str)}**. "
-                "Проверьте реквизиты ниже и подтвердите отправку кодом из SMS:"
+                f"Счёт списания •••• {customer_account[-4:]}. Проверьте реквизиты и подтвердите отправку кодом из SMS."
             ),
             planTitle=plan.title,
             plan=plan.to_plan_steps(),
@@ -2104,17 +2081,17 @@ class AgentOrchestrator:
         if forecast:
             today = self.demo_date or bank_today()
             days = min(90, max(1, report_days(user_query, today)))
-            return await analysis_turn(ctx, bank, trace, today, AnalysisQuery("forecast", days))
+            return await analysis_turn(ctx, bank, trace, today, AnalysisQuery("forecast", days, ctx.account))
         trace.intent = "check_balance"
-        plan = PlanTracker("Проверка остатков", [("profile", "Загружаю список счетов"),
-                                                  ("balance", "Получаю актуальные остатки")])
+        plan = PlanTracker("Проверка остатка", [("profile", "Проверяю выбранный счёт"),
+                                               ("balance", "Получаю актуальный остаток")])
         plan.start("profile")
         c_code, client_data, _ = await bank.request("GET", f"/api/v1/clients/{ctx.client_id}")
         if c_code != 200:
             plan.fail("profile", f"Ошибка API HTTP {c_code}")
             return self._handle_api_error(ctx, trace, "профиля клиента", c_code, client_data, plan=plan)
-        accounts = client_data.get("accounts", [])
-        if not accounts:
+        account = ctx.account
+        if account is None or account not in client_data.get("accounts", []):
             plan.warn("profile", "Открытых расчётных счетов нет")
             trace.gaps.append("У клиента отсутствуют открытые расчётные счета.")
             trace.decisionReason = "Без открытого счёта остаток получить невозможно."
@@ -2122,24 +2099,18 @@ class AgentOrchestrator:
                                      reply="У организации нет открытых расчётных счетов. Откройте счёт в разделе «Продукты».",
                                      planTitle=plan.title, plan=plan.to_plan_steps(), steps=plan.to_step_labels(),
                                      trace=trace, tag="Нет счетов", tagStyle="warning")
-        plan.done("profile", f"Счетов организации: {len(accounts)}")
+        plan.done("profile", f"Выбран счёт •••• {account[-4:]}")
         plan.start("balance")
-        totals: dict[str, decimal.Decimal] = {}
-        for acc in accounts:
-            code, data, _ = await bank.request("GET", f"/api/v1/accounts/{acc}/balance")
-            if code != 200:
-                plan.fail("balance", f"Ошибка API HTTP {code}")
-                return self._handle_api_error(ctx, trace, f"баланса счёта {acc}", code, data, plan=plan)
-            currency = data["currency"]["alphaCode"]
-            balance = decimal.Decimal(data["balance"])
-            totals[currency] = totals.get(currency, decimal.Decimal("0.00")) + balance
-            trace.facts.append(f"{acc} · {_fmt_money(balance, currency)}")
-        amount = " · ".join(_fmt_money(total, currency) for currency, total in totals.items())
+        code, data, _ = await bank.request("GET", f"/api/v1/accounts/{account}/balance")
+        if code != 200:
+            plan.fail("balance", f"Ошибка API HTTP {code}")
+            return self._handle_api_error(ctx, trace, f"баланса счёта {account}", code, data, plan=plan)
+        amount = _fmt_money(data["balance"], data["currency"]["alphaCode"])
+        trace.facts.append(f"{account} · {amount}")
         plan.done("balance", amount)
-        trace.decisionReason = f"Сложены актуальные остатки по {len(accounts)} счетам клиента отдельно по каждой валюте."
-        lines = "\n".join(f"• {line}" for line in trace.facts)
+        trace.decisionReason = "Актуальный остаток выбранного счёта получен из банковского API."
         return AgentChatResponse(sessionId=ctx.session_id, clientId=ctx.client_id,
-                                 reply=f"Остатки организации «{client_data['name']}»:\n{lines}\n\nИтого: {amount}.",
+                                 reply=f"На выбранном счёте •••• {account[-4:]} доступно **{amount}**.",
                                  planTitle=plan.title, plan=plan.to_plan_steps(), steps=plan.to_step_labels(),
                                  trace=trace, tag="Баланс", tagStyle="info")
 

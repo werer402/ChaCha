@@ -19,7 +19,8 @@ if TYPE_CHECKING:
 FORECAST = re.compile(
     r"прогноз|стратеги|кассов\w*\s+разрыв|до\s+конца\s+месяца|(?:ближайш|следующ)\w*\s+месяц"
     r"|хватит\s+ли|сколько\s+.{0,30}останется|когда\s+.{0,35}(?:поступ|спиш|оплат|плат)|"
-    r"остат\w*\s+(?:через|к\s+концу)|план\w*\s+(?:денег|платежей|расходов|на\s+месяц)|плат[её]жн\w*\s+календар", re.I)
+    r"остат\w*\s+(?:через|к\s+концу)|(?:что\s+будет|как\s+изменится).{0,30}баланс\w*\s+через"
+    r"|план\w*\s+(?:денег|платежей|расходов|на\s+месяц)|плат[её]жн\w*\s+календар", re.I)
 ACCOUNT_ANALYSIS = re.compile(r"(?:анализ|проанализир|разбер)\w*.{0,35}\b(?:сч[её]т|денег|финанс)\w*", re.I)
 HISTORY = re.compile(r"движени\w*\s+(?:средств|денег)|расход\w*\s+и\s+поступлен|доход\w*\s+и\s+расход"
                      r"|денежн\w*\s+поток|сколько\s+.{0,30}(?:пришл[ои]|списал|ушл[ои]|поступил|потратил)", re.I)
@@ -104,8 +105,10 @@ async def overview(bank: BankInternalClient, client_id: int, today: dt.date, que
             plan.warn("calc", "Нет исходных остатков")
         return report
 
-    dataset = await read(bank, f"/api/v1/clients/{client_id}/finance-activity",
-                         params={"asOf": today.isoformat(), "start": min(history_start, today).isoformat(), "end": end.isoformat()})
+    params = {"asOf": today.isoformat(), "start": min(history_start, today).isoformat(), "end": end.isoformat()}
+    if query.account:
+        params["account"] = query.account
+    dataset = await read(bank, f"/api/v1/clients/{client_id}/finance-activity", params=params)
     events = [event for event in dataset["events"] if event["account"] in active]
     past = [event for event in events if event["kind"] == "actual" and history_start.isoformat() <= event["date"] <= history_end.isoformat()]
     upcoming = [event for event in events if event["kind"] != "actual"]
@@ -521,9 +524,7 @@ async def route_finance(ctx: SessionContext, bank: BankInternalClient, trace: Ex
         return clarify(ctx, trace, "Какой график построить: прогноз остатка, движение денег или расходы по категориям?",
                        ["Прогноз остатка", "Движение денег", "Расходы по категориям"], "Показатель для графика")
 
-    account = preferred_account if re.search(r"по\s+(?:этому|выбранному)\s+сч[её]ту", text, re.I) else None
-    if full_iban:
-        account = full_iban[0].upper()
+    account = full_iban[0].upper() if full_iban else preferred_account
     continuing = active_followup and previous is not None
     days = report_days(text, today, previous.days if continuing else 30)
     if not 1 <= days <= 90:

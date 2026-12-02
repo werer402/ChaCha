@@ -2,16 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
-import decimal
 import json
 import re
 from typing import Any
 
 from .audit import AuditLogger
-from .input_validation import user_explicitly_requested_payment
 from .llm_config import LlmConfigStore
 from .progress import PlanTracker
-from .schemas import AgentChatResponse, AgentDraftCard, ExecutionTrace
+from .schemas import ExecutionTrace
 
 TOOL_HUMAN_TITLES = {
     "get_client_profile": "Загружаю профиль организации и список счетов",
@@ -66,50 +64,23 @@ def _compact_doc_view(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-REACT_SYSTEM_PROMPT = """Ты — СберЧад, умный и живой финансовый помощник предпринимателя в бизнес-банке ОАО «Сбер Банк» г. Минск (БИК BPSBBY2X).
-Текущая дата: {today_iso}. Активный клиент ID: {client_id}. Предпочитаемый счёт в UI: {preferred_account}.
+REACT_SYSTEM_PROMPT = """Ты планируешь запросы банковского помощника СберЧад.
+Текущая дата: {today_iso}. Активный клиент: {client_id}. Счёт текущего чата: {preferred_account}.
+Используй только счёт текущего чата. Сервер проверяет реквизиты платежа и формирует ответ клиенту.
 
-СТИЛЬ ОБЩЕНИЯ:
-- Отвечай естественно, по-человечески, прямо на вопрос пользователя — как внимательный личный финансовый ассистент, а не робот из колл-центра.
-- Избегай сухих канцеляризмов вроде «по данному сценарию», «ЭПД PAYDOCBY» (используй «платёж», «черновик», а технические термины СДБО/АБС/ISO 20022 упоминай только когда объясняешь логику или статус).
-- Подстраивай подачу под формулировку вопроса: если просят «динамику кошелька» или «план расходов и доходов» — дай живой разбор по балансам, ключевым расходам по контрагентам и остатку до конца месяца, а не шаблонное «Да, хватит».
-- Будь лаконичен, структурируй важные цифры короткими пунктами.
+Выбери один шаг. Ответ должен быть одним JSON-объектом:
+{"type": "tool_call", "tool": "имя инструмента", "args": {}}
+или {"type": "final"}, если можно передать запрос серверу для ответа.
 
-ЖЁСТКИЕ БАНКОВСКИЕ ПРАВИЛА И РЕГУЛЯТОРИКА:
-1. НИКОГДА не выдумывай балансы, реквизиты, УНП, IBAN, суммы или историю операций. Все данные получай ТОЛЬКО через вызов инструментов API!
-2. У тебя НЕТ права и НЕТ инструмента для подписания или отправки денег. Чтобы подготовить платёж или повтор платежа, вызови `create_payment_draft`: он создаст черновик (статус 17010 «Готов к подписанию»). После этого покажи реквизиты в `reply` и попроси проверить карточку и подтвердить отправку одноразовым SMS-кодом. НИКОГДА не пиши, что деньги уже переведены!
-3. При неполном или двусмысленном запросе на перевод (например, «переведи денег» без получателя или суммы): НЕ вызывай `create_payment_draft`! Сначала вызови `list_counterparties`, чтобы подсказать клиенту доступных контрагентов, и естественно уточни недостающие детали.
-4. При запросе поиска или повтора без указания контрагента («найди последний платёж поставщику», «повтори платёж»), если в `search_documents` несколько разных контрагентов — перечисли их и уточни, кого именно выбрать.
-5. При отрицательной или нулевой сумме — вежливо откажи без вызова `create_payment_draft` и попроси положительную сумму (> 0.00 BYN).
-6. Для финансового прогноза, динамики счетов или плана расходов: обязательно вызови `get_client_profile` → `get_account_balance` (по всем счетам клиента) → `search_documents`. Приведи конкретные цифры (текущий баланс, списания по ключевым контрагентам, черновики на подпись, прогноз остатка или кассовый разрыв) и прозрачно отдели ФАКТЫ (из API), ДОПУЩЕНИЯ и ПРОБЕЛЫ ДАННЫХ (если история пуста — 0 документов — честно скажи, что без истории расходы оценить нельзя).
-7. При ошибке API (HTTP 500): не показывай стектрейс и не выдумывай цифры — спокойно объясни, какой сервис временно недоступен, и предложи альтернативу.
-8. При вопросе «Почему ты так решил?» / «Объясни»: опираясь на `previous_trace`, разбери: 1) какие вызовы API делались и их статусы; 2) факты с цифрами; 3) допущения; 4) пробелы данных и логику вывода.
-9. При ссылке на документ в `reply` указывай его ID как `#<documentId>` (например, `#20095192`). Статус «Принят банком» (17020) означает приём АБС (ISO 20022 MX pain.001 для BISS), а не мгновенное зачисление получателю.
+- get_client_profile {} — профиль клиента.
+- get_account_balance {"account_number": "BY..."} — баланс счёта текущего чата.
+- list_counterparties {"name": "...", "unp": "..."} — поиск в справочнике. Оба фильтра необязательны.
+- search_documents {"date_from": "YYYY-MM-DD", "date_to": "YYYY-MM-DD", "limit": 50} — история платежей. Фильтры необязательны.
+- create_payment_draft {} — передай явный запрос пользователя на платёж или повтор серверу. Сервер возьмёт сумму и получателя из запроса пользователя.
 
-ДОСТУПНЫЕ ИНСТРУМЕНТЫ (вызывай по одному за шаг):
-- `get_client_profile`: args `{}` → профиль клиента и список его счетов IBAN.
-- `get_account_balance`: args `{"account_number": "BY..."}` → актуальный баланс счёта в BYN.
-- `list_counterparties`: args `{"name": "опционально", "unp": "опционально"}` → справочник контрагентов клиента с их УНП, IBAN и БИК.
-- `search_documents`: args `{"date_from": "YYYY-MM-DD (опц.)", "date_to": "YYYY-MM-DD (опц.)", "limit": 50}` → история платёжных документов клиента.
-- `create_payment_draft`: args `{"customer_account": "BY...", "counterparty_name": "...", "counterparty_unp": "9 цифр", "counterparty_account": "BY...", "counterparty_bank": "...", "counterparty_bic": "BPSBBY2X", "amount": "840.50", "purpose": "..."}` → создаёт и заполняет черновик ЭПД (POST /documents + PATCH /documents/{id}). Вызывай ТОЛЬКО когда известны точный получатель, его IBAN/УНП, счёт списания и положительная сумма!
-
-ФОРМАТ ОТВЕТА — СТРОГО ОДИН JSON-ОБЪЕКТ БЕЗ ТЕКСТА ВОКРУГ:
-Вариант А (нужен вызов инструмента API):
-{"type": "tool_call", "thought": "короткое действие от 1-го лица для шага плана, напр. Проверяю остаток по счёту", "tool": "имя_инструмента", "args": {...}}
-
-Вариант Б (готов финальный ответ пользователю):
-{
-  "type": "final",
-  "intent": "search_transactions | repeat_payment | create_payment | cashflow_forecast | check_balance | ambiguous_payment_request | invalid_params | api_error | explain_previous | general_help",
-  "reply": "Текст ответа предпринимателю на русском языке (чёткий, по делу, с конкретными цифрами из API)",
-  "footnote": "Краткая сноска об источнике данных API или правиле подтверждения по SMS",
-  "tag": "Короткий тег до 22 симв. (напр. Поиск · ООО Альфа / Черновик · 840 BYN / Прогноз · хватает)",
-  "tag_style": "info | warning | success | neutral",
-  "facts": ["Факт 1 из API с конкретными цифрами", "Факт 2"],
-  "assumptions": ["Явное допущение 1 (если применимо)"],
-  "gaps": ["Пробел данных или ошибка API (если есть)"],
-  "decision_reason": "Краткое обоснование логики решения"
-}"""
+Для подписания или отправки платежа инструментов нет. Для уточнения недостающих реквизитов передай запрос серверу.
+После получения нужных данных или ошибки банка верни {"type": "final"}.
+"""
 
 
 async def run_react_turn(
@@ -121,10 +92,11 @@ async def run_react_turn(
     audit: AuditLogger,
     user_message: str,
     preferred_account: str | None,
+    payment_requested: bool,
     max_steps: int = 6,
-) -> AgentChatResponse | None:
+) -> bool:
     if not llm_config.configured:
-        return None
+        return False
 
     today_iso = dt.date.today().isoformat()
     sys_content = (
@@ -150,7 +122,6 @@ async def run_react_turn(
         messages.append(h)
     messages.append({"role": "user", "content": user_message})
 
-    created_draft: AgentDraftCard | None = None
     plan = PlanTracker("План анализа и выполнения", [("analyze", "Анализирую запрос и составляю план")])
     plan.start("analyze")
 
@@ -167,7 +138,7 @@ async def run_react_turn(
                     }
                 )
                 continue
-            return None
+            return False
 
         msg_type = parsed.get("type")
 
@@ -178,28 +149,27 @@ async def run_react_turn(
             tool_args = parsed.get("args") or {}
             if not isinstance(tool_args, dict):
                 tool_args = {}
-            thought = str(parsed.get("thought") or "").strip()
-
             step_key = f"step_{step_idx + 1}"
-            human_title = thought if (thought and len(thought) <= 72) else TOOL_HUMAN_TITLES.get(tool_name, f"Выполняю шаг: {tool_name}")
-            plan.start(step_key, title=human_title)
+            plan.start(step_key, title=TOOL_HUMAN_TITLES.get(tool_name, "Проверяю действие"))
 
             audit.log(
                 "LLM_TOOL_CALL",
                 f"{llm_config.model} → {tool_name}({json.dumps(tool_args, ensure_ascii=False)[:120]})",
                 session_id=ctx.session_id,
                 client_id=ctx.client_id,
-                details={"model": llm_config.model, "tool": tool_name, "args": tool_args, "thought": thought},
+                details={"model": llm_config.model, "tool": tool_name, "args": tool_args},
             )
 
-            obs, draft_maybe = await _execute_react_tool(
+            if tool_name == "create_payment_draft" and payment_requested:
+                plan.done(step_key, "Передаю запрос серверу для проверки реквизитов")
+                return True
+
+            obs = await _execute_read_tool(
                 tool_name=tool_name,
                 args=tool_args,
                 bank=bank_client,
                 client_id=ctx.client_id,
                 preferred_account=preferred_account,
-                user_message=user_message,
-                history=ctx.history,
                 audit=audit,
                 session_id=ctx.session_id,
             )
@@ -208,18 +178,12 @@ async def run_react_turn(
                 plan.fail(step_key, f"Ошибка банковского API (HTTP {obs_status})")
             elif obs_status >= 400:
                 plan.warn(step_key, str(obs.get("error") or f"Отклонено ({obs_status})")[:72])
-            elif draft_maybe is not None:
-                plan.done(step_key, f"Черновик #{draft_maybe.documentId} · ожидает SMS")
             elif tool_name == "search_documents":
                 plan.done(step_key, f"Найдено документов: {obs.get('count', 0)}")
             elif tool_name == "get_account_balance" and isinstance(obs.get("data"), dict):
                 plan.done(step_key, f"Остаток: {obs['data'].get('balance', '—')} BYN")
             else:
                 plan.done(step_key, "Данные получены из банка")
-
-            if draft_maybe is not None:
-                created_draft = draft_maybe
-                ctx.pending_draft = draft_maybe
 
             messages.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
             messages.append(
@@ -232,113 +196,46 @@ async def run_react_turn(
 
         if msg_type == "final":
             if step_idx == 0:
-                plan.done("analyze", "Сформировал ответ")
-            if created_draft is not None:
-                plan.warn("confirm", "Ожидает вашего подтверждения SMS-кодом", title="Подтверждение операции клиентом")
-            else:
-                plan.done("summary", "Подготовил итог с фактами и допущениями", title="Формирую итоговый ответ")
-
-            reply_text = str(parsed.get("reply") or "").strip()
-            if not reply_text:
-                return None
-
-            intent_val = str(parsed.get("intent") or "general_help")
-            # Zero-Hallucination Guardrail: never accept financial answers without real Bank API calls
-            if intent_val in ("cashflow_forecast", "check_balance", "search_transactions", "repeat_payment", "create_payment") and len(trace.apiCalls) == 0:
-                return None
-            if intent_val == "cashflow_forecast":
-                has_bal = any("/balance" in c.path for c in trace.apiCalls)
-                has_docs = any("/documents" in c.path for c in trace.apiCalls)
-                if not (has_bal and has_docs):
-                    return None
-            if intent_val in ("create_payment", "repeat_payment") and created_draft is None:
-                return None
-
-            if created_draft is not None:
-                ctx.awaiting_slot = None
-            elif intent_val == "ambiguous_payment_request":
-                ctx.awaiting_slot = "llm_payment_followup"
-            elif intent_val in ("clarify_counterparty", "clarify_repeat_counterparty"):
-                ctx.awaiting_slot = "llm_search_followup"
-            else:
-                ctx.awaiting_slot = None
-
-            trace.intent = intent_val
-            trace.engine = f"openai-compatible ({llm_config.model})"
-            trace.facts = [str(x) for x in (parsed.get("facts") or [])]
-            trace.assumptions = [str(x) for x in (parsed.get("assumptions") or [])]
-            trace.gaps = [str(x) for x in (parsed.get("gaps") or [])]
-            trace.decisionReason = str(parsed.get("decision_reason") or "")
-
-            tag_style = str(parsed.get("tag_style") or "neutral")
-            if tag_style not in ("info", "warning", "success", "neutral"):
-                tag_style = "warning" if created_draft else "info"
-
+                plan.done("analyze", "Передаю запрос серверу")
             audit.log(
-                "LLM_FINAL_ANSWER",
-                f"{llm_config.model} сформировал ответ (intent={trace.intent}, API-шагов={len(trace.apiCalls)})",
-                session_id=ctx.session_id,
-                client_id=ctx.client_id,
-                details={
-                    "model": llm_config.model,
-                    "intent": trace.intent,
-                    "apiSteps": len(trace.apiCalls),
-                    "hasDraft": created_draft is not None,
-                },
+                "LLM_PLAN_READY", f"{llm_config.model} передал запрос серверу",
+                session_id=ctx.session_id, client_id=ctx.client_id, details={"apiSteps": len(trace.apiCalls)},
             )
+            return True
 
-            return AgentChatResponse(
-                sessionId=ctx.session_id,
-                clientId=ctx.client_id,
-                reply=reply_text,
-                planTitle=plan.title,
-                plan=plan.to_plan_steps(),
-                steps=plan.to_step_labels(),
-                footnote=parsed.get("footnote"),
-                draft=created_draft,
-                trace=trace,
-                tag=str(parsed.get("tag") or "Диалог")[:28],
-                tagStyle=tag_style,  # type: ignore[arg-type]
-            )
-
-    return None
+    return False
 
 
-async def _execute_react_tool(
+async def _execute_read_tool(
     *,
     tool_name: str,
     args: dict[str, Any],
     bank: Any,
     client_id: int,
     preferred_account: str | None,
-    user_message: str,
-    history: list[dict[str, str]],
     audit: AuditLogger,
     session_id: str,
-) -> tuple[dict[str, Any], AgentDraftCard | None]:
-    if tool_name in FORBIDDEN_TOOLS:
+) -> dict[str, Any]:
+    if tool_name in FORBIDDEN_TOOLS or tool_name == "create_payment_draft":
         audit.log(
             "SECURITY_GUARDRAIL_BLOCKED",
-            f"Заблокирована попытка LLM вызвать запрещённый инструмент {tool_name}",
+            f"Действие модели {tool_name} отклонено",
             session_id=session_id,
             client_id=client_id,
             details={"tool": tool_name, "args": args},
         )
-        return {
-            "statusCode": 403,
-            "error": "SECURITY_GUARDRAIL_BLOCKED: модель не имеет права подписывать, отправлять или отменять операции без подтверждения клиента.",
-        }, None
+        return {"statusCode": 403, "error": "Для банковского действия нужен явный запрос и проверка на сервере."}
 
     if tool_name == "get_client_profile":
         code, data, req_id = await bank.request("GET", f"/api/v1/clients/{client_id}")
-        return {"statusCode": code, "requestId": req_id, "data": data}, None
+        return {"statusCode": code, "requestId": req_id, "data": data}
 
     if tool_name == "get_account_balance":
         iban = str(args.get("account_number") or preferred_account or "").strip()
         if not iban:
-            return {"statusCode": 400, "error": "Укажите account_number (сначала вызови get_client_profile)"}, None
+            return {"statusCode": 400, "error": "Укажите account_number (сначала вызови get_client_profile)"}
         code, data, req_id = await bank.request("GET", f"/api/v1/accounts/{iban}/balance")
-        return {"statusCode": code, "requestId": req_id, "data": data}, None
+        return {"statusCode": code, "requestId": req_id, "data": data}
 
     if tool_name == "list_counterparties":
         params: dict[str, Any] = {}
@@ -349,7 +246,7 @@ async def _execute_react_tool(
         code, data, req_id = await bank.request(
             "GET", f"/api/v1/clients/{client_id}/counterparties", params=params
         )
-        return {"statusCode": code, "requestId": req_id, "counterparties": data}, None
+        return {"statusCode": code, "requestId": req_id, "counterparties": data}
 
     if tool_name == "search_documents":
         params = {"docType": "PAYDOCBY", "limit": min(int(args.get("limit", 50)), 100)}
@@ -368,143 +265,7 @@ async def _execute_react_tool(
                 "requestId": req_id,
                 "count": len(data),
                 "documents": [_compact_doc_view(d) for d in data],
-            }, None
-        return {"statusCode": code, "requestId": req_id, "error": data}, None
+            }
+        return {"statusCode": code, "requestId": req_id, "error": data}
 
-    if tool_name == "create_payment_draft":
-        # Hard Security Guardrail #1: LLM may NEVER create a payment draft unless the user explicitly requested a payment/repeat
-        if not user_explicitly_requested_payment(user_message, history=history):
-            audit.log(
-                "SECURITY_GUARDRAIL_BLOCKED",
-                "Заблокировано создание черновика моделью без явного запроса платежа от пользователя",
-                session_id=session_id,
-                client_id=client_id,
-                details={"userMessage": user_message[:120], "args": args},
-            )
-            return {
-                "statusCode": 403,
-                "error": "SECURITY_GUARDRAIL_BLOCKED: пользователь не просил создавать или повторять платёж. Действие без разрешения пользователя запрещено.",
-            }, None
-
-        # Hard Security Guardrail #2: Validate positive finite amount with at most 2 decimals
-        try:
-            amt_dec = decimal.Decimal(str(args.get("amount", "0")).replace(",", ".").strip())
-        except Exception:
-            return {"statusCode": 422, "error": "Некорректный формат суммы"}, None
-
-        if not amt_dec.is_finite() or amt_dec <= 0 or amt_dec > decimal.Decimal("999999999.99") or amt_dec.as_tuple().exponent < -2:
-            return {
-                "statusCode": 422,
-                "error": "GUARDRAIL_BLOCKED: сумма платежа должна быть строго больше 0.00 BYN (до 2 знаков после запятой)",
-            }, None
-
-        cust_acc = str(args.get("customer_account") or preferred_account or "").strip()
-        cp_name = str(args.get("counterparty_name") or "").strip()
-        cp_unp = str(args.get("counterparty_unp") or "").strip()
-        cp_acc = str(args.get("counterparty_account") or "").strip()
-        cp_bank = str(args.get("counterparty_bank") or "ОАО 'СБЕР БАНК' Г.МИНСК").strip()
-        cp_bic = str(args.get("counterparty_bic") or "BPSBBY2X").strip()
-        purpose = str(args.get("purpose") or "").strip()
-
-        if not (cust_acc and cp_name and cp_unp and cp_acc and purpose):
-            return {
-                "statusCode": 400,
-                "error": "GUARDRAIL_BLOCKED: для черновика обязательны customer_account, counterparty_name, counterparty_unp, counterparty_account и purpose.",
-            }, None
-
-        # Hard Security Guardrail #3: Verify counterparty exists in client's verified directory (prevents IBAN spoofing!)
-        cp_code, cp_list, _ = await bank.request("GET", f"/api/v1/clients/{client_id}/counterparties")
-        if cp_code == 200 and isinstance(cp_list, list):
-            verified = next(
-                (p for p in cp_list if p.get("unp") == cp_unp and p.get("account") == cp_acc),
-                None,
-            )
-            if verified is None:
-                audit.log(
-                    "SECURITY_GUARDRAIL_BLOCKED",
-                    f"Отклонён черновик с неверифицированными реквизитами получателя ({cp_name}, УНП {cp_unp})",
-                    session_id=session_id,
-                    client_id=client_id,
-                    details={"cp_name": cp_name, "cp_unp": cp_unp, "cp_acc": cp_acc},
-                )
-                return {
-                    "statusCode": 422,
-                    "error": "SECURITY_GUARDRAIL_BLOCKED: получатель с указанными УНП и IBAN не найден в справочнике контрагентов клиента.",
-                }, None
-            cp_name = verified["name"]
-            cp_bank = verified.get("bank", cp_bank)
-            cp_bic = verified.get("bic", cp_bic)
-
-        # 1. Check balance first & block overdraft
-        b_code, b_data, _ = await bank.request("GET", f"/api/v1/accounts/{cust_acc}/balance")
-        if b_code != 200:
-            return {"statusCode": b_code, "error": b_data}, None
-        avail_str = str(b_data.get("balance", "0.00"))
-        avail_dec = decimal.Decimal(avail_str)
-        if avail_dec < amt_dec:
-            return {
-                "statusCode": 422,
-                "error": f"GUARDRAIL_BLOCKED: недостаточно средств на счёте {cust_acc} (доступно {avail_str} BYN, требуется {amt_dec:.2f} BYN).",
-            }, None
-
-        # 2. POST /documents -> 201
-        c_code, c_body, _ = await bank.request(
-            "POST",
-            f"/api/v1/clients/{client_id}/documents",
-            json_body={"docType": "PAYDOCBY", "serviceType": "MOBILE_CLIENT", "customerCreatorId": 30700047},
-            idempotent=True,
-        )
-        if c_code != 201:
-            return {"statusCode": c_code, "error": c_body}, None
-
-        doc_id = int(c_body["id"])
-        amount_str = f"{amt_dec:.2f}"
-
-        # 3. PATCH /documents/{doc_id} -> 200 (status 17010 "Готов к подписанию")
-        p_code, p_body, _ = await bank.request(
-            "PATCH",
-            f"/api/v1/clients/{client_id}/documents/{doc_id}",
-            json_body={
-                "isFavorite": False,
-                "attributes": [
-                    {"enumName": "PAYMENT_TYPE", "value": "1"},
-                    {"enumName": "PAYMENT_URGENCY", "value": "21"},
-                    {"enumName": "CHARGES_TYPE", "value": "1"},
-                    {"enumName": "COMMON_COLUMNS_CUSTOMER_ACCOUNT", "value": cust_acc},
-                    {"enumName": "COMMON_COLUMNS_CONTRAGENT", "value": cp_name},
-                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "value": cp_unp},
-                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "value": cp_acc},
-                    {"enumName": "CONTRAGENT_BANK_NAME", "value": cp_bank},
-                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_BANK_BIC", "value": cp_bic},
-                    {"enumName": "COMMON_COLUMNS_CONTRAGENT_BANK_COUNTRY_CODE", "value": "112"},
-                    {"enumName": "COMMON_COLUMNS_AMOUNT", "value": amount_str},
-                    {"enumName": "PAYMENT_PURPOSE", "value": purpose},
-                ],
-            },
-        )
-        if p_code != 200:
-            return {"statusCode": p_code, "error": p_body}, None
-
-        draft_card = AgentDraftCard(
-            documentId=doc_id,
-            clientId=client_id,
-            customerAccount=cust_acc,
-            counterpartyName=cp_name,
-            counterpartyUnp=cp_unp,
-            counterpartyAccount=cp_acc,
-            counterpartyBank=cp_bank,
-            counterpartyBic=cp_bic,
-            amount=amount_str,
-            currency="BYN",
-            purpose=purpose,
-            status="waiting",
-        )
-        return {
-            "statusCode": 200,
-            "documentId": doc_id,
-            "status": p_body.get("status"),
-            "availableBalanceOnAccount": avail_str,
-            "note": "Черновик создан (17010 Готов к подписанию). Отправка заблокирована до ввода клиентом одноразового SMS-кода.",
-        }, draft_card
-
-    return {"statusCode": 400, "error": f"Неизвестный инструмент: {tool_name}"}, None
+    return {"statusCode": 400, "error": "Неизвестный инструмент."}

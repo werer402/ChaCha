@@ -74,10 +74,11 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
     @router.get("/clients/{id}")
     def get_client_by_id(
         id: Annotated[int, Path(ge=1)],
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> dict:
         t0 = time.perf_counter()
-        client = store.get_client(id)
+        client = store.get_client(id, account)
         audit.log(
             "API_CALL",
             f"GET /api/v1/clients/{id} → 200 ({client['name']})",
@@ -114,31 +115,34 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         return bal
 
     @router.get("/clients/{id}/finance-activity")
-    def get_finance_activity(id: int, asOf: dt.date, start: dt.date, end: dt.date, headers: BankHeaders = Depends()) -> dict:
+    def get_finance_activity(id: int, asOf: dt.date, start: dt.date, end: dt.date,
+                             account: str | None = None, headers: BankHeaders = Depends()) -> dict:
         if not dt.timedelta(0) <= end - start <= dt.timedelta(days=220) or not start <= asOf <= end:
             raise BankApiError(422, "Unprocessable Entity", "Укажите диапазон анализа до 220 дней, включающий дату расчёта.")
-        activity = store.finance_activity(id, asOf, start, end)
+        activity = store.finance_activity(id, asOf, start, end, account)
         audit.log("API_CALL", f"Прочитан календарь движения средств ({len(activity['events'])} событий)",
                   client_id=id, session_id=headers.session_id, request_id=headers.request_id,
                   method="GET", endpoint=f"/api/v1/clients/{id}/finance-activity", status_code=200)
         return activity
 
     @router.get("/clients/{id}/payroll")
-    def get_payroll(id: int, period: dt.date, account: str | None = None, headers: BankHeaders = Depends()) -> dict:
+    def get_payroll(id: int, period: dt.date, account: str | None = None, scoped: bool = False,
+                    headers: BankHeaders = Depends()) -> dict:
         if period.day != 1:
             raise BankApiError(422, "Unprocessable Entity", "Укажите первый день расчётного месяца.")
-        data = store.preview_payroll(id, period, account)
+        data = store.preview_payroll(id, period, account, scoped=scoped)
         audit.log("API_CALL", "Прочитана зарплатная ведомость", client_id=id, session_id=headers.session_id,
                   request_id=headers.request_id, method="GET", endpoint=f"/api/v1/clients/{id}/payroll", status_code=200)
         return data
 
     @router.post("/clients/{id}/payroll")
-    def create_payroll(id: int, period: dt.date, account: str | None = None, headers: BankHeaders = Depends()) -> dict:
+    def create_payroll(id: int, period: dt.date, account: str | None = None, scoped: bool = False,
+                       headers: BankHeaders = Depends()) -> dict:
         if period.day != 1:
             raise BankApiError(422, "Unprocessable Entity", "Укажите первый день расчётного месяца.")
         if not headers.session_id:
             raise BankApiError(400, "Bad Request", "Для подготовки ведомости нужна сессия.")
-        data = store.prepare_payroll(id, headers.session_id, period, account, bank_today())
+        data = store.prepare_payroll(id, headers.session_id, period, account, bank_today(), scoped=scoped)
         if data.get("documentId"):
             audit.log("PAYROLL_DRAFT_READY", "Зарплатная ведомость готова к проверке", client_id=id,
                       session_id=headers.session_id, request_id=headers.request_id, method="POST",
@@ -179,6 +183,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         isFavorite: Annotated[bool | None, Query()] = None,
         limit: Annotated[int, Query()] = 20,
         offset: Annotated[int, Query()] = 0,
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> list[dict]:
         t0 = time.perf_counter()
@@ -203,6 +208,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
             is_favorite=isFavorite,
             limit=limit,
             offset=offset,
+            account=account,
         )
         audit.log(
             "API_CALL",
@@ -230,6 +236,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         body: CreateDocumentRequest,
         response: Response,
         x_idempotency_key: Annotated[str | None, Header(alias="X-Idempotency-Key")] = None,
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> JSONResponse:
         t0 = time.perf_counter()
@@ -238,6 +245,8 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         idem_key = _validate_uuid(x_idempotency_key, "X-Idempotency-Key")
         scope = f"create_doc:{id}"
         payload_dict = body.model_dump()
+        if account is not None:
+            payload_dict["account"] = account
 
         cached = store.check_idempotency(scope, idem_key, payload_dict)
         if cached:
@@ -252,6 +261,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
             doc_type=body.docType,
             service_type=body.serviceType,
             creator_id=body.customerCreatorId,
+            account=account,
         )
         location = f"/api/v1/clients/{id}/documents/{doc_id}"
         resp_body = {"id": doc_id}
@@ -282,6 +292,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         id: Annotated[int, Path(ge=1)],
         documentId: Annotated[int, Path(ge=1)],
         body: PatchDocumentRequest,
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> dict:
         t0 = time.perf_counter()
@@ -290,6 +301,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
             documentId,
             is_favorite=body.isFavorite,
             attributes=[a.model_dump() for a in body.attributes],
+            account=account,
         )
         attrs_map = {a["enumName"]: a["value"] for a in updated["attributes"]}
         audit.log(
@@ -315,11 +327,13 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
     def request_document_sms(
         id: Annotated[int, Path(ge=1)],
         documentId: Annotated[int, Path(ge=1)],
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> RequestSmsResponse:
         t0 = time.perf_counter()
         destination = sms.destination(id)
-        rec = store.request_sms_otp(id, documentId, phone=destination, reject_active=bool(destination), session_id=headers.session_id)
+        rec = store.request_sms_otp(id, documentId, phone=destination, reject_active=bool(destination),
+                                   session_id=headers.session_id, account=account)
         if destination:
             try:
                 sms.send(destination, documentId, rec.code)
@@ -354,12 +368,15 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
         documentId: Annotated[int, Path(ge=1)],
         body: SignDocumentRequest,
         x_idempotency_key: Annotated[str | None, Header(alias="X-Idempotency-Key")] = None,
+        account: str | None = None,
         headers: BankHeaders = Depends(),
     ) -> JSONResponse:
         t0 = time.perf_counter()
         idem_key = _validate_uuid(x_idempotency_key, "X-Idempotency-Key")
         scope = f"sign_doc:{id}:{documentId}:{headers.session_id}"
         payload_dict = body.model_dump()
+        if account is not None:
+            payload_dict["account"] = account
 
         cached = store.check_idempotency(scope, idem_key, payload_dict)
         if cached:
@@ -373,6 +390,7 @@ def create_bank_router(store: BankStore, audit: AuditLogger, sms: SmsGateway) ->
             signature=body.signature,
             certificate_serial=body.certificateSerial,
             session_id=headers.session_id,
+            account=account,
         )
         store.save_idempotency(scope, idem_key, payload_dict, 200, signed)
 

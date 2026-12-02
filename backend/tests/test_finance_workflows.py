@@ -63,7 +63,13 @@ class FinanceWorkflowTests(unittest.TestCase):
         self.assertEqual(Decimal(end[0]["value"]), projected)
         result = self.turn("Объясни стратегию на ближайший месяц")
         self.assertIn("резерв", result["reply"])
-        self.assertEqual(result["charts"][0], report["charts"][0])
+        selected_account = report["accounts"][0]["account"]
+        scoped_report = self.client.get("/api/agent/analysis", params={
+            "clientId": CLIENT, "days": 30, "account": selected_account,
+        }).json()
+        self.assertEqual(result["charts"][0], scoped_report["charts"][0])
+        self.assertNotEqual(scoped_report["available"], report["available"])
+        self.assertTrue(all(event["account"] == selected_account for event in scoped_report["events"]))
         self.assertTrue(any("finance-activity" in call["path"] for call in result["trace"]["apiCalls"]))
         self.assertIn("Принятые допущения", self.turn("Почему ты так решил?")["reply"])
         focused = self.turn("Сколько денег останется после зарплаты?")
@@ -135,5 +141,5 @@ class FinanceWorkflowTests(unittest.TestCase):
         self.assertIn("условным", result["reply"])
         self.assertIsNone(result["payroll"]["documentId"])
         self.assertEqual(before, self.store.list_documents(CLIENT))
-        missing = self.turn("Посчитай налоги по зарплате за текущий месяц", client_id=2000000023)
+        missing = self.turn("Посчитай налоги по зарплате за текущий месяц", session="other-client", client_id=2000000023)
         self.assertIn("нужен список сотрудников", missing["reply"].lower())

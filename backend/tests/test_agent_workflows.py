@@ -34,8 +34,10 @@ class WorkflowTests(unittest.TestCase):
         self.app.state.orchestrator._try_ollama_tool_plan = AsyncMock(return_value=None)
         return TestClient(self.app)
 
-    def workflow(self, client, message, session="workflow"):
-        reply = client.post("/api/agent/chat/stream", json={"sessionId": session, "clientId": CLIENT, "message": message})
+    def workflow(self, client, message, session="workflow", account=None):
+        reply = client.post("/api/agent/chat/stream", json={
+            "sessionId": session, "clientId": CLIENT, "message": message, "preferredAccount": account,
+        })
         self.assertEqual(reply.status_code, 200)
         events = [json.loads(line) for line in reply.iter_lines()]
         self.assertEqual(events[-1]["type"], "result", events)
@@ -170,12 +172,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_search_result_can_repeat_exact_document_and_trace_confirmed_payment(self):
         with self.start() as client:
-            _, found = self.workflow(client, "Найди последний платёж ООО Альфа")
+            first_account, second_account = self.store.get_client(CLIENT)["accounts"]
+            original_balance = self.store.get_balance(first_account)["balance"]
+            _, found = self.workflow(client, "Найди последний платёж ООО Альфа", account=second_account)
             self.assertIn("840", found["reply"])
             self.assertTrue(found["repeatPrompt"].startswith("Повтори платёж #"))
             _, draft_result = self.workflow(client, found["repeatPrompt"])
             draft = draft_result["draft"]
             self.assertEqual(draft["amount"], "840.50")
+            self.assertEqual(draft["customerAccount"], second_account)
             self.assertEqual(draft["counterpartyName"], "ООО Альфа")
             params = {"sessionId": "workflow", "clientId": CLIENT, "documentId": draft["documentId"]}
             code = client.post("/api/agent/request-sms", json=params).json()["demoSmsCode"]
@@ -188,6 +193,113 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("после проверки одноразового кода", why["reply"])
             events = client.get("/api/audit/logs", params={"sessionId": "workflow"}).json()
             self.assertTrue(any(event["eventType"] == "USER_CONFIRMED" for event in events))
+            client.post("/api/demo/faults", json={"balance500": False})
+            self.assertEqual(self.store.get_balance(first_account)["balance"], original_balance)
+
+    def test_chat_and_workspace_stay_on_the_selected_account(self):
+        with self.start() as client:
+            first, second = self.store.get_client(CLIENT)["accounts"]
+            other_client = 2000000022
+            other = self.store.resolve_account(other_client)
+            session = {"sessionId": "scoped", "clientId": CLIENT}
+            workspace_params = {"clientId": CLIENT, "sessionId": "scoped"}
+            _, selected = self.workflow(client, "Найди последний платёж ООО Альфа", "scoped", first)
+            self.assertIn("1 250", selected["reply"])
+            self.assertNotIn("840", selected["reply"])
+            workspace = client.get("/api/agent/workspace", params=workspace_params).json()
+            self.assertEqual([account["accountNumber"] for account in workspace["accounts"]], [first])
+            self.assertNotIn(20095193, [doc["id"] for doc in workspace["documents"]])
+
+            for path in ("/api/agent/chat", "/api/agent/chat/stream"):
+                message = {**session, "message": "Проверь баланс"}
+                self.assertEqual(client.post(path, json={**message, "preferredAccount": second}).status_code, 403)
+                self.assertEqual(client.post(path, json={**message, "clientId": other_client}).status_code, 403)
+                self.assertEqual(client.post(path, json={**message, "sessionId": "new",
+                                                        "preferredAccount": other}).status_code, 403)
+                response = client.post(path, json={**message, "preferredAccount": first})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(second, response.text)
+
+            self.assertEqual(client.get("/api/agent/workspace", params={**workspace_params, "account": second}).status_code, 403)
+            _, denied = self.workflow(client, f"Переведи 150 BYN ООО Бета со счёта {second}", "scoped")
+            self.assertEqual(denied["trace"]["intent"], "account_access_denied")
+            self.assertIsNone(denied["draft"])
+            _, draft_result = self.workflow(client, PAYMENT, "other-account", second)
+            draft = draft_result["draft"]
+            self.assertEqual(draft["customerAccount"], second)
+            pending = {**session, "documentId": draft["documentId"]}
+            self.assertEqual(client.post("/api/agent/request-sms", json=pending).status_code, 409)
+            self.assertEqual(client.post("/api/agent/cancel", json=pending).status_code, 409)
+
+    def test_natural_balance_question_reads_only_selected_account(self):
+        with self.start() as client:
+            first, second = self.store.get_client(CLIENT)["accounts"]
+            question = "Какая сумма сейчас доступна на бизнес-счёте?"
+            planner = self.app.state.orchestrator._try_ollama_tool_plan
+            planner.return_value = ("get_pending_documents", {})
+            _, balance = self.workflow(client, question, account=second)
+            planner.assert_not_awaited()
+            self.assertEqual(balance["trace"]["intent"], "check_balance")
+            self.assertIn("19 830,00 BYN", balance["reply"])
+            self.assertNotIn("24 950", balance["reply"])
+            paths = [call["path"] for call in balance["trace"]["apiCalls"]]
+            self.assertIn(f"/api/v1/accounts/{second}/balance", paths)
+            self.assertNotIn(f"/api/v1/accounts/{first}/balance", paths)
+
+            client.post("/api/demo/faults", json={"balance500": True})
+            _, failure = self.workflow(client, question)
+            self.assertEqual(failure["trace"]["intent"], "api_error")
+            self.assertNotIn("19 830", failure["reply"])
+
+    def test_payment_checks_source_phrases_and_foreign_currency_before_creating_draft(self):
+        with self.start() as client:
+            first, second = self.store.get_client(CLIENT)["accounts"]
+            before = self.store.list_documents(CLIENT)
+            for prompt in (
+                "Переведи 150 BYN ООО Бета за упаковку со второго счёта",
+                f"Переведи 150 BYN ООО Бета за материалы. Списать с {second}",
+                "Сколько денег на втором счёте?",
+            ):
+                _, result = self.workflow(client, prompt, account=first)
+                self.assertEqual(result["trace"]["intent"], "account_access_denied", prompt)
+                self.assertIsNone(result["draft"])
+            for i, prompt in enumerate((
+                "Переведи 150 ₽ ООО Бета",
+                "Переведи 150 RUB ООО Бета",
+                "Переведи 150 российских рублей ООО Бета",
+                "Повтори платёж #20095192 на 150 ₽",
+            )):
+                _, result = self.workflow(client, prompt, session=f"currency-{i}", account=first)
+                self.assertIn("Укажите сумму в белорусских рублях", result["reply"])
+                self.assertIsNone(result["draft"])
+            self.assertEqual(self.store.list_documents(CLIENT), before)
+
+            _, corrected = self.workflow(client, f"150 BYN со счёта {first}", session="currency-0", account=first)
+            self.assertEqual(corrected["draft"]["amount"], "150.00")
+            self.assertEqual(corrected["draft"]["counterpartyName"], "ООО Бета")
+            self.assertEqual(corrected["draft"]["customerAccount"], first)
+            self.assertIn(f"•••• {first[-4:]}", corrected["reply"])
+
+    def test_accountless_customer_can_chat_without_financial_access(self):
+        with self.start() as client:
+            session = {"sessionId": "general-no-account", "clientId": 2000000024}
+            before = self.store.list_documents(session["clientId"])
+            reply = client.post("/api/agent/chat/stream", json={**session, "message": "Как открыть расчётный счёт?"})
+            self.assertEqual(reply.status_code, 200)
+            result = json.loads(list(reply.iter_lines())[-1])["response"]
+            self.assertIn("«Продукты»", result["reply"])
+
+            payment = client.post("/api/agent/chat", json={**session, "message": PAYMENT})
+            self.assertEqual(payment.status_code, 200)
+            self.assertIsNone(payment.json()["draft"])
+            self.assertEqual(payment.json()["trace"]["apiCalls"], [])
+            self.assertEqual(self.store.list_documents(session["clientId"]), before)
+            workspace = client.get("/api/agent/workspace", params=session).json()
+            self.assertEqual(workspace["accounts"], [])
+            self.assertEqual(workspace["documents"], [])
+            self.assertEqual(client.post("/api/agent/chat", json={
+                **session, "message": "Покажи баланс", "preferredAccount": self.store.resolve_account(CLIENT),
+            }).status_code, 403)
 
     def test_gibberish_offtopic_and_greetings_feel_natural(self):
         with self.start() as client:

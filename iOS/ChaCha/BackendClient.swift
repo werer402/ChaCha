@@ -356,7 +356,10 @@ final class BackendClient {
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else { throw BackendError.invalidURL }
         guard http.statusCode == 200 else {
-            throw BackendError.serverError(http.statusCode, "Сервер не принял запрос агента")
+            let message = http.statusCode == 403
+                ? "Для другого счёта откройте новый чат."
+                : "Сервер не принял запрос агента"
+            throw BackendError.serverError(http.statusCode, message)
         }
         let decoder = JSONDecoder()
         for try await line in bytes.lines where !line.isEmpty {

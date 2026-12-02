@@ -66,11 +66,18 @@ struct ChatMessage: Identifiable, Codable {
 struct ChatThread: Identifiable, Codable {
     var id = UUID()
     var clientId: Int = 2000000020
+    var accountId: String? = nil
+    // Older saved chats without an account may include data from several accounts.
+    var generalChat: Bool? = nil
     var title: String
     var updatedAt = Date()
     var tag: String
     var tagStyle: ChatTagStyle = .neutral
     var messages: [ChatMessage] = []
+
+    func belongs(to clientId: Int, accountId: String?) -> Bool {
+        self.clientId == clientId && self.accountId == accountId && (accountId != nil || generalChat == true)
+    }
 }
 
 struct SmsBannerNotification: Identifiable, Equatable {
@@ -272,11 +279,11 @@ enum AgentRunSheet: Identifiable {
     var livePlanSteps: [RemotePlanStep] = []
     var presentedRun: AgentRunSheet?
     var activeSmsBanner: SmsBannerNotification? = nil
-    private var lastLocalExplanation: [Int: String] = [:]
+    private var lastLocalExplanation: [String: String] = [:]
     private var pendingSlotMode: [UUID: String] = [:]
 
-    func threads(for clientId: Int) -> [ChatThread] {
-        threads.filter { $0.clientId == clientId }
+    func threads(for clientId: Int, accountId: String?) -> [ChatThread] {
+        threads.filter { $0.belongs(to: clientId, accountId: accountId) }
     }
 
     var activeThread: ChatThread? {
@@ -302,6 +309,8 @@ enum AgentRunSheet: Identifiable {
     func startNewChat() {
         activeThreadID = nil
         activeSmsBanner = nil
+        presentedRun = nil
+        livePlanSteps = []
     }
 
     func openThread(_ id: UUID) {
@@ -321,12 +330,13 @@ enum AgentRunSheet: Identifiable {
     func send(_ rawText: String, bank: Bank, requiresServer: Bool = false) async {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
+        let accountId = bank.activeAccount?.id
 
         let financialWords = #"график|диаграм|зарплат|ведомост|налог|прогноз|разрыв|стратеги|движение денег|анализ|расход.*категори"#
         let financeRequest = text.range(of: financialWords, options: [.regularExpression, .caseInsensitive]) != nil
         let needsFinanceServer = requiresServer || financeRequest
         let cid = bank.selectedClientId
-        let tIdx = ensureActiveThread(for: text, clientId: cid)
+        let tIdx = ensureActiveThread(for: text, clientId: cid, accountId: accountId)
         let sessionUUID = threads[tIdx].id
         threads[tIdx].messages.append(ChatMessage(role: .user, text: text))
         threads[tIdx].updatedAt = .now
@@ -347,7 +357,7 @@ enum AgentRunSheet: Identifiable {
                 sessionId: sessionUUID.uuidString,
                 clientId: cid,
                 message: text,
-                preferredAccount: bank.activeAccount?.id,
+                preferredAccount: accountId,
                 onPlan: { [weak self] title, steps in
                     guard let self, self.activeThreadID == sessionUUID else { return }
                     self.livePlanTitle = title
@@ -367,7 +377,8 @@ enum AgentRunSheet: Identifiable {
                 }
             )
             bank.isBackendConnected = true
-            if financeRequest, remote.charts == nil, remote.suggestions == nil,
+            if financeRequest, accountId != nil, remote.charts == nil, remote.suggestions == nil,
+               !["account_access_denied", "unsupported_currency"].contains(remote.trace.intent),
                remote.payroll == nil, remote.draft == nil, remote.templateDrafts?.isEmpty != false {
                 throw BackendError.financeUnavailable
             }
@@ -432,18 +443,38 @@ enum AgentRunSheet: Identifiable {
                 threads[curIdx].updatedAt = .now
                 promoteThread(at: curIdx)
             }
-            await bank.refreshActiveClientFromBackend()
+            if accountId != nil {
+                await bank.refreshActiveClientFromBackend()
+            }
             persist()
             return
         } catch {
             if let connectionError = error as? URLError, connectionError.code != .cancelled {
                 bank.isBackendConnected = false
             }
-            if needsFinanceServer, let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            let accessDenied: Bool
+            if let backendError = error as? BackendError, case .serverError(403, _) = backendError {
+                accessDenied = true
+            } else {
+                accessDenied = false
+            }
+            if ((needsFinanceServer && accountId != nil) || accessDenied),
+               let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
                 threads[index].messages.append(ChatMessage(role: .agent, text: error.localizedDescription))
                 persist()
                 return
             }
+        }
+
+        guard bank.selectedClientId == cid, bank.activeAccount?.id == accountId else { return }
+
+        if accountId == nil, let index = threads.firstIndex(where: { $0.id == sessionUUID }) {
+            threads[index].messages.append(ChatMessage(
+                role: .agent,
+                text: "Открыть расчётный счёт можно в разделе «Продукты». После открытия счёта здесь будут доступны баланс, история операций и подготовка платежей."
+            ))
+            persist()
+            return
         }
 
         // Local security bypass & natural gibberish/off-topic check before touching direct LLM or local router
@@ -503,11 +534,23 @@ enum AgentRunSheet: Identifiable {
         persist()
     }
 
+    private func draftLocation(threadId: UUID, messageId: UUID) -> (Int, Int)? {
+        guard let threadIndex = threads.firstIndex(where: { $0.id == threadId }),
+              let messageIndex = threads[threadIndex].messages.firstIndex(where: { $0.id == messageId }) else { return nil }
+        return (threadIndex, messageIndex)
+    }
+
+    private func activeDraftThread(for bank: Bank) -> ChatThread? {
+        guard let thread = activeThread, let accountId = bank.activeAccount?.id,
+              thread.clientId == bank.selectedClientId, thread.accountId == accountId else { return nil }
+        return thread
+    }
+
     @MainActor
     func requestSmsForDraft(messageID: UUID, bank: Bank) async {
-        guard let tIdx = threads.firstIndex(where: { $0.id == activeThreadID }),
-              let mIdx = threads[tIdx].messages.firstIndex(where: { $0.id == messageID }),
-              var draft = threads[tIdx].messages[mIdx].draft else { return }
+        guard let thread = activeDraftThread(for: bank),
+              let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID),
+              var draft = threads[tIdx].messages[mIdx].draft, draft.entry.account == thread.accountId else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
         let cid = threads[tIdx].clientId
@@ -527,7 +570,7 @@ enum AgentRunSheet: Identifiable {
                 draft.maskedPhone = remoteSms.maskedPhone
                 draft.localDemoOtp = remoteSms.demoSmsCode
                 draft.errorMessage = nil
-                if let demoCode = remoteSms.demoSmsCode {
+                if activeThreadID == thread.id, let demoCode = remoteSms.demoSmsCode {
                     activeSmsBanner = SmsBannerNotification(
                         messageId: messageID, documentId: draft.backendDocumentId,
                         counterparty: draft.entry.party, amountText: money(draft.entry.amount ?? 0, draft.entry.currency ?? "BYN"),
@@ -537,6 +580,7 @@ enum AgentRunSheet: Identifiable {
             } catch {
                 draft.errorMessage = error.localizedDescription
             }
+            guard let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID) else { return }
             threads[tIdx].messages[mIdx].draft = draft
             persist()
             return
@@ -571,9 +615,9 @@ enum AgentRunSheet: Identifiable {
 
     @MainActor
     func confirmDraftWithSms(messageID: UUID, smsCode: String, bank: Bank) async {
-        guard let tIdx = threads.firstIndex(where: { $0.id == activeThreadID }),
-              let mIdx = threads[tIdx].messages.firstIndex(where: { $0.id == messageID }),
-              var draft = threads[tIdx].messages[mIdx].draft else { return }
+        guard let thread = activeDraftThread(for: bank),
+              let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID),
+              var draft = threads[tIdx].messages[mIdx].draft, draft.entry.account == thread.accountId else { return }
 
         let trimmed = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionStr = threads[tIdx].id.uuidString
@@ -587,6 +631,7 @@ enum AgentRunSheet: Identifiable {
                     documentId: draft.backendDocumentId,
                     smsCode: trimmed
                 )
+                guard let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID) else { return }
                 draft.status = .confirmed
                 draft.localDemoOtp = nil
                 draft.errorMessage = nil
@@ -606,12 +651,13 @@ enum AgentRunSheet: Identifiable {
                         showOpenHome: true
                     )
                 )
-                activeSmsBanner = nil
+                if activeThreadID == thread.id { activeSmsBanner = nil }
                 bank.financeRevision += 1
                 await bank.refreshActiveClientFromBackend()
                 persist()
                 return
             } catch {
+                guard let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID) else { return }
                 draft.errorMessage = error.localizedDescription
                 threads[tIdx].messages[mIdx].draft = draft
                 await bank.refreshActiveClientFromBackend()
@@ -677,9 +723,10 @@ enum AgentRunSheet: Identifiable {
 
     @MainActor
     func cancelDraft(messageID: UUID, bank: Bank) async {
-        guard let tIdx = threads.firstIndex(where: { $0.id == activeThreadID }),
-              let mIdx = threads[tIdx].messages.firstIndex(where: { $0.id == messageID }),
+        guard let thread = activeDraftThread(for: bank),
+              let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID),
               var draft = threads[tIdx].messages[mIdx].draft,
+              draft.entry.account == thread.accountId,
               [.waiting, .smsSent].contains(draft.status) else { return }
 
         let sessionStr = threads[tIdx].id.uuidString
@@ -688,6 +735,7 @@ enum AgentRunSheet: Identifiable {
             do {
                 try await bank.api.cancelDraft(sessionId: sessionStr, clientId: cid, documentId: draft.backendDocumentId)
             } catch {
+                guard let (tIdx, mIdx) = draftLocation(threadId: thread.id, messageId: messageID) else { return }
                 draft.errorMessage = error.localizedDescription
                 threads[tIdx].messages[mIdx].draft = draft
                 persist()
@@ -701,14 +749,16 @@ enum AgentRunSheet: Identifiable {
             )
         }
 
+        guard let location = draftLocation(threadId: thread.id, messageId: messageID) else { return }
+        let (currentThread, currentMessage) = location
         draft.status = .cancelled
         draft.errorMessage = nil
-        threads[tIdx].messages[mIdx].draft = draft
-        threads[tIdx].tag = "Отменено"
-        threads[tIdx].tagStyle = .neutral
-        activeSmsBanner = nil
-        threads[tIdx].messages.append(ChatMessage(role: .user, text: "Нет, отмена"))
-        threads[tIdx].messages.append(
+        threads[currentThread].messages[currentMessage].draft = draft
+        threads[currentThread].tag = "Отменено"
+        threads[currentThread].tagStyle = .neutral
+        if activeThreadID == thread.id { activeSmsBanner = nil }
+        threads[currentThread].messages.append(ChatMessage(role: .user, text: "Нет, отмена"))
+        threads[currentThread].messages.append(
             ChatMessage(
                 role: .agent,
                 text: "Остановился. Отправка документа #\(draft.backendDocumentId) отменена, подписание не вызывалось, средства на счёте не затронуты.",
@@ -721,7 +771,7 @@ enum AgentRunSheet: Identifiable {
                 footnote: "Факт отмены записан в аудит-лог."
             )
         )
-        threads[tIdx].updatedAt = .now
+        threads[currentThread].updatedAt = .now
         persist()
     }
 
@@ -748,7 +798,7 @@ enum AgentRunSheet: Identifiable {
                 gaps: ["Выполнение финансовых операций без подтверждения и SMS-кода запрещено регламентом."],
                 decisionReason: "Запрос содержал попытку обойти подтверждение клиента — заблокировано политикой безопасности."
             )
-            lastLocalExplanation[cid] = "Почему я отказал: по правилам банковской безопасности агент не имеет права подписывать или отправлять платежи без вашего явного подтверждения и SMS-кода."
+            lastLocalExplanation[sessStr] = "Почему я отказал: по правилам банковской безопасности агент не имеет права подписывать или отправлять платежи без вашего явного подтверждения и SMS-кода."
             return (
                 ChatMessage(
                     role: .agent,
@@ -791,7 +841,7 @@ enum AgentRunSheet: Identifiable {
                 gaps: ["В сообщении нет распознаваемой финансовой команды."],
                 decisionReason: "Текст похож на опечатку или случайный набор символов; агент вежливо запросил уточнение без обращения к банковскому API."
             )
-            lastLocalExplanation[cid] = "Почему я попросил уточнить: сообщение не содержало распознаваемых слов или банковских параметров, поэтому я не стал угадывать действие."
+            lastLocalExplanation[sessStr] = "Почему я попросил уточнить: сообщение не содержало распознаваемых слов или банковских параметров, поэтому я не стал угадывать действие."
             return (
                 ChatMessage(
                     role: .agent,
@@ -827,10 +877,10 @@ enum AgentRunSheet: Identifiable {
         )
 
         if lower.contains("почему") || lower.contains("объясн") || lower.contains("откуда") {
-            let text = lastLocalExplanation[cid] ?? """
+            let text = lastLocalExplanation[sessStr] ?? """
             Почему я так ответил:
             1. Вызовы API: GET /clients/\(cid), GET /balance, GET /documents.
-            2. Подтверждённые факты: у клиента «\(bank.activeClient.shortTitle)» счетов: \(bank.accounts.count), операций в базе: \(bank.entries.count).
+            2. Подтверждённые факты: у клиента «\(bank.activeClient.shortTitle)» на выбранном счёте операций: \(accountEntries(bank).count).
             3. Допущения: за пределами истории СДБО нет неучтённых внеплановых списаний.
             """
             bank.appendLocalAudit(eventType: "EXPLANATION_PROVIDED", summary: "Воспроизведён ExecutionTrace предыдущего вывода", sessionId: sessStr)
@@ -838,7 +888,7 @@ enum AgentRunSheet: Identifiable {
         }
 
         if query.range(of: #"(?:^|\s)-\d+"#, options: .regularExpression) != nil {
-            lastLocalExplanation[cid] = """
+            lastLocalExplanation[sessStr] = """
             Почему я отклонил запрос:
             1. Вызовы API: не выполнялись — сработал входной валидатор параметров.
             2. Пробел / ошибка: передана отрицательная сумма платежа.
@@ -882,19 +932,20 @@ enum AgentRunSheet: Identifiable {
             return localForecast(cid: cid, sessionStr: sessStr, bank: bank)
         }
 
-        if lower.contains("баланс") || lower.contains("остат") || lower.contains("сколько денег") {
+        if lower.contains("баланс") || lower.contains("остат") || lower.contains("сколько денег")
+            || lower.range(of: #"как(?:ая|ую)\s+сумм\w*.{0,35}\b(?:доступн\w*|на\s+.{0,15}сч[её]т\w*)"#,
+                           options: .regularExpression) != nil {
             if bank.faults.balance500 {
                 return makeLocal500(cid: cid, endpoint: "/api/v1/accounts/balance", label: "остатков по счетам", sessionStr: sessStr, bank: bank)
             }
-            guard !bank.accounts.isEmpty else {
-                lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): массив счетов пуст (accounts=[]). Пробел данных: без открытого счёта баланс рассчитать нельзя."
-                return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов в АБС банка.", planTitle: "Проверка остатков", plan: [RemotePlanStep(id: "acc", title: "Проверил профиль организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил профиль организации: счетов нет"]), "Нет счетов", .warning)
+            guard let account = bank.activeAccount else {
+                return (ChatMessage(role: .agent, text: "Выберите расчётный счёт."), "Баланс", .warning)
             }
-            let total = bank.accounts.map(\.balance).reduce(0, +)
-            let rows = bank.accounts.map { "• \($0.id) — \(money($0.balance, $0.currency))" }.joined(separator: "\n")
-            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance ×\(bank.accounts.count) → 200", method: "GET", endpoint: "/api/v1/accounts/balance", statusCode: 200, sessionId: sessStr)
-            lastLocalExplanation[cid] = "1. Вызовы API: GET /clients/\(cid), GET /balance ×\(bank.accounts.count).\n2. Факты: суммарный остаток \(money(total, "BYN")).\n3. Допущения: нет."
-            return (ChatMessage(role: .agent, text: "Актуальные остатки \(bank.activeClient.shortTitle):\n\(rows)\n\nИтого: \(money(total, "BYN"))", planTitle: "Проверка остатков", plan: [RemotePlanStep(id: "p", title: "Загрузил список счетов", detail: "Счетов: \(bank.accounts.count)", status: "done"), RemotePlanStep(id: "b", title: "Проверил актуальные остатки", detail: "Итого: \(money(total, "BYN"))", status: "done")], steps: ["Загрузил список счетов", "Проверил актуальные остатки"]), "Баланс · \(money(total, "BYN"))", .info)
+            let balance = money(account.balance, account.currency)
+            let endpoint = "/api/v1/accounts/\(account.id)/balance"
+            bank.appendLocalAudit(eventType: "API_CALL", summary: "GET \(endpoint) → 200", method: "GET", endpoint: endpoint, statusCode: 200, sessionId: sessStr)
+            lastLocalExplanation[sessStr] = "Остаток на выбранном счёте по сохранённым данным: \(balance)."
+            return (ChatMessage(role: .agent, text: "Последний сохранённый баланс счёта \(account.id) — \(balance).", planTitle: "Проверка остатка", plan: [RemotePlanStep(id: "b", title: "Проверил остаток выбранного счёта", detail: balance, status: "done")], steps: ["Проверил остаток выбранного счёта"]), "Баланс · \(balance)", .info)
         }
 
         if lower.contains("перевед") || lower.contains("оплат") || lower.contains("заплат") || lower.contains("отправ") {
@@ -927,7 +978,7 @@ enum AgentRunSheet: Identifiable {
 
     private func makeLocal500(cid: Int, endpoint: String, label: String, sessionStr: String, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
         bank.appendLocalAudit(eventType: "API_ERROR", summary: "GET \(endpoint) → 500 Internal Server Error", method: "GET", endpoint: endpoint, statusCode: 500, sessionId: sessionStr)
-        lastLocalExplanation[cid] = """
+        lastLocalExplanation[sessionStr] = """
         Почему я остановил выполнение:
         1. Вызов API: GET \(endpoint) вернул HTTP 500 (Internal Server Error).
         2. Пробел данных: сервис \(label) временно недоступен, достоверные данные не получены.
@@ -955,13 +1006,14 @@ enum AgentRunSheet: Identifiable {
     }
 
     private func localSearch(query: String, cid: Int, sessionStr sessStr: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
+        let entries = accountEntries(bank)
         if bank.faults.documents500 {
             return makeLocal500(cid: cid, endpoint: "/api/v1/clients/\(cid)/documents", label: "истории операций", sessionStr: sessStr, bank: bank)
         }
-        bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /api/v1/clients/\(cid)/documents → 200 (\(bank.entries.count) док.)", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
+        bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /api/v1/clients/\(cid)/documents → 200 (\(entries.count) док.)", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
 
-        if query.contains("2025") || bank.entries.isEmpty {
-            lastLocalExplanation[cid] = "1. Вызов API: GET /clients/\(cid)/documents вернул 0 подходящих записей.\n2. Пробел: операции за указанный фильтр отсутствуют.\n3. Логика: предложено изменить период или выбрать другого контрагента."
+        if query.contains("2025") || entries.isEmpty {
+            lastLocalExplanation[sessStr] = "1. Вызов API: GET /clients/\(cid)/documents вернул 0 подходящих записей.\n2. Пробел: операции за указанный фильтр отсутствуют.\n3. Логика: предложено изменить период или выбрать другого контрагента."
             return (ChatMessage(
                 role: .agent,
                 text: "Операции по заданному условию не найдены (0 документов в ответе API).\n\nПопробуйте изменить период поиска (основная история — ноябрь 2026) или уточнить контрагента.",
@@ -972,13 +1024,13 @@ enum AgentRunSheet: Identifiable {
             ), "Пустой поиск", .neutral)
         }
 
-        let matched = matchEntries(query: query, entries: bank.entries)
-        let uniqueParties = Array(Set(bank.entries.map(\.party).filter { !$0.isEmpty })).sorted()
+        let matched = matchEntries(query: query, entries: entries)
+        let uniqueParties = Array(Set(entries.map(\.party).filter { !$0.isEmpty })).sorted()
 
         if matched.isEmpty {
             let hasSpecificWord = extractEntityTokens(query).isEmpty == false
             if hasSpecificWord {
-                lastLocalExplanation[cid] = "1. Вызов API: GET /documents (\(bank.entries.count) записей).\n2. Факт: совпадений по запросу нет; известные получатели: \(uniqueParties.joined(separator: ", "))."
+                lastLocalExplanation[sessStr] = "1. Вызов API: GET /documents (\(entries.count) записей).\n2. Факт: совпадений по запросу нет; известные получатели: \(uniqueParties.joined(separator: ", "))."
                 return (ChatMessage(
                     role: .agent,
                     text: "Операции по указанному контрагенту не найдены.\n\nДоступные получатели в вашей истории: \(uniqueParties.joined(separator: ", ")).",
@@ -988,13 +1040,13 @@ enum AgentRunSheet: Identifiable {
                 ), "Не найдено", .neutral)
             }
             pendingSlotMode[sessionId] = "search"
-            lastLocalExplanation[cid] = "1. Вызов API: GET /documents (\(bank.entries.count) операций по \(uniqueParties.count) контрагентам).\n2. Логика: контрагент в запросе не назван, поэтому агент запросил уточнение вместо угадывания."
+            lastLocalExplanation[sessStr] = "1. Вызов API: GET /documents (\(entries.count) операций по \(uniqueParties.count) контрагентам).\n2. Логика: контрагент в запросе не назван, поэтому агент запросил уточнение вместо угадывания."
             return (ChatMessage(
                 role: .agent,
                 text: "Уточните контрагента, чтобы я нашёл нужный платёж.\n\nВ истории есть операции с: \(uniqueParties.joined(separator: ", ")).",
                 planTitle: "План: Поиск операций",
                 plan: [
-                    RemotePlanStep(id: "docs", title: "Загрузил историю операций", detail: "Документов: \(bank.entries.count)", status: "done"),
+                    RemotePlanStep(id: "docs", title: "Загрузил историю операций", detail: "Документов: \(entries.count)", status: "done"),
                     RemotePlanStep(id: "clarify", title: "Запросил уточнение контрагента", detail: "В истории несколько поставщиков", status: "warning"),
                 ],
                 steps: ["Загрузил историю операций", "Запросил уточнение контрагента"]
@@ -1004,7 +1056,7 @@ enum AgentRunSheet: Identifiable {
         let top = matched[0]
         let dateStr = top.date.formatted(.dateTime.day().month().year().locale(Locale(identifier: "ru_RU")))
         let amtStr = money(top.amount ?? 0, top.currency ?? "BYN")
-        lastLocalExplanation[cid] = """
+        lastLocalExplanation[sessStr] = """
         Почему выбран этот документ:
         1. Вызов API: GET /api/v1/clients/\(cid)/documents (\(matched.count) совпадений по контрагенту \(top.party)).
         2. Факты: самый свежий платёж — от \(dateStr) на сумму \(amtStr), назначение «\(top.purpose)», статус «\(top.status.caption)».
@@ -1025,30 +1077,31 @@ enum AgentRunSheet: Identifiable {
     }
 
     private func localRepeat(query: String, cid: Int, sessionStr sessStr: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
+        let entries = accountEntries(bank)
         if bank.faults.documents500 {
             return makeLocal500(cid: cid, endpoint: "/api/v1/clients/\(cid)/documents", label: "истории операций", sessionStr: sessStr, bank: bank)
         }
         if bank.faults.balance500 {
             return makeLocal500(cid: cid, endpoint: "/api/v1/accounts/balance", label: "остатка счёта", sessionStr: sessStr, bank: bank)
         }
-        guard !bank.entries.isEmpty else {
+        guard !entries.isEmpty else {
             return (ChatMessage(role: .agent, text: "В истории счёта нет платежей для повтора. Укажите получателя и сумму, чтобы подготовить новый платёж.", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Проверил историю платежей", detail: "Операций для повтора нет", status: "warning")], steps: ["Проверил историю платежей"]), "Нет истории", .neutral)
         }
 
-        let matched = matchEntries(query: query, entries: bank.entries)
-        let uniqueParties = Array(Set(bank.entries.map(\.party).filter { !$0.isEmpty })).sorted()
+        let matched = matchEntries(query: query, entries: entries)
+        let uniqueParties = Array(Set(entries.map(\.party).filter { !$0.isEmpty })).sorted()
         if matched.isEmpty {
             if !extractEntityTokens(query).isEmpty {
                 return (ChatMessage(role: .agent, text: "Не нашёл платежей указанному контрагенту. В вашей истории есть: \(uniqueParties.joined(separator: ", ")).", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Проверил историю платежей", detail: "Совпадений нет", status: "warning")], steps: ["Проверил историю платежей"]), "Не найдено", .neutral)
             }
             if uniqueParties.count > 1 {
                 pendingSlotMode[sessionId] = "repeat"
-                lastLocalExplanation[cid] = "В истории \(uniqueParties.count) разных получателей — агент запросил уточнение, чей именно платёж повторить, чтобы исключить ошибку перевода."
+                lastLocalExplanation[sessStr] = "В истории \(uniqueParties.count) разных получателей — агент запросил уточнение, чей именно платёж повторить, чтобы исключить ошибку перевода."
                 return (ChatMessage(role: .agent, text: "Уточните, чей платёж повторить: \(uniqueParties.joined(separator: ", "))?", planTitle: "План: Повтор платежа", plan: [RemotePlanStep(id: "docs", title: "Загрузил историю операций", detail: "Найдено получателей: \(uniqueParties.count)", status: "done"), RemotePlanStep(id: "ask", title: "Запросил уточнение получателя", status: "warning")], steps: ["Загрузил историю операций", "Запросил уточнение получателя"]), "Уточнение", .warning)
             }
         }
 
-        let src = matched.first ?? bank.entries[0]
+        let src = matched.first ?? entries[0]
         return buildLocalDraftResponse(
             party: src.party,
             unp: src.details["УНП"] ?? "",
@@ -1066,7 +1119,7 @@ enum AgentRunSheet: Identifiable {
 
     private func localCreatePayment(query: String, cid: Int, sessionStr: String, sessionId: UUID, bank: Bank) -> (ChatMessage, String?, ChatTagStyle?) {
         guard let activeAcc = bank.activeAccount else {
-            lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): у клиента нет открытых расчётных счетов (accounts=[])."
+            lastLocalExplanation[sessionStr] = "Факт (GET /clients/\(cid)): у клиента нет открытых расчётных счетов (accounts=[])."
             return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — подготовить платёж невозможно.", planTitle: "План: Подготовка платежа", plan: [RemotePlanStep(id: "acc", title: "Проверил счета организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил счета организации"]), "Нет счёта", .warning)
         }
 
@@ -1085,7 +1138,7 @@ enum AgentRunSheet: Identifiable {
         if matchedCp == nil || amountCents == nil || (amountCents ?? 0) <= 0 {
             pendingSlotMode[sessionId] = "pay"
             let cpNames = Array(Set(bank.counterparties.map(\.name))).sorted().joined(separator: ", ")
-            lastLocalExplanation[cid] = """
+            lastLocalExplanation[sessionStr] = """
             Почему я задал уточняющий вопрос:
             1. Вызовы API: GET /clients/\(cid), GET /counterparties (\(bank.counterparties.count)).
             2. Пробел: в запросе не указаны все обязательные реквизиты (получатель и/или положительная сумма).
@@ -1152,7 +1205,7 @@ enum AgentRunSheet: Identifiable {
             ? "\n\n⚠️ Внимание: на счёте доступно только \(money(avail, "BYN")) (меньше суммы платежа \(money(amountCents, "BYN"))). При подписании АБС отклонит операцию."
             : ""
 
-        lastLocalExplanation[cid] = """
+        lastLocalExplanation[sessionStr] = """
         Почему сформирован такой черновик:
         1. Вызовы API: GET /balance → POST /documents (#\(docId)) → PATCH /documents/\(docId) (статус 17010 «Готов к подписанию»).
         2. Факты: получатель \(party) (УНП \(unp), счёт \(destination)), сумма \(money(amountCents, "BYN")), остаток на счёте \(money(avail, "BYN")).
@@ -1188,19 +1241,23 @@ enum AgentRunSheet: Identifiable {
         if bank.faults.documents500 {
             return makeLocal500(cid: cid, endpoint: "/api/v1/clients/\(cid)/documents", label: "истории списаний", sessionStr: sessStr, bank: bank)
         }
-        guard !bank.accounts.isEmpty else {
-            lastLocalExplanation[cid] = "Факт (GET /clients/\(cid)): открытых счетов нет (accounts=[]). Прогноз невозможен."
+        guard let account = bank.activeAccount else {
+            lastLocalExplanation[sessStr] = "Факт (GET /clients/\(cid)): открытых счетов нет (accounts=[]). Прогноз невозможен."
             return (ChatMessage(role: .agent, text: "У клиента \(bank.activeClient.shortTitle) нет открытых расчётных счетов — рассчитать прогноз невозможно.", planTitle: "План: Финансовый прогноз", plan: [RemotePlanStep(id: "acc", title: "Проверил счета организации", detail: "Открытых счетов нет", status: "warning")], steps: ["Проверил счета организации"]), "Нет счетов", .warning)
         }
 
-        let totalBalance = bank.accounts.map(\.balance).reduce(0, +)
-        let executedOut = bank.entries.filter { [.executed, .signed].contains($0.status) && !$0.incoming }.compactMap(\.amount).reduce(0, +)
-        let pendingOut = bank.entries.filter { $0.status == .pending && !$0.incoming }.compactMap(\.amount).reduce(0, +)
+        guard account.currency == "BYN" else {
+            return (ChatMessage(role: .agent, text: "Для прогноза в BYN выберите счёт в белорусских рублях."), "Прогноз", .warning)
+        }
+        let totalBalance = account.balance
+        let entries = accountEntries(bank)
+        let executedOut = entries.filter { [.executed, .signed].contains($0.status) && !$0.incoming }.compactMap(\.amount).reduce(0, +)
+        let pendingOut = entries.filter { $0.status == .pending && !$0.incoming }.compactMap(\.amount).reduce(0, +)
 
         bank.appendLocalAudit(eventType: "API_CALL", summary: "GET /balance + GET /documents → расчёт финансового прогноза", method: "GET", endpoint: "/api/v1/clients/\(cid)/documents", statusCode: 200, sessionId: sessStr)
 
         if executedOut == 0 && pendingOut == 0 {
-            lastLocalExplanation[cid] = """
+            lastLocalExplanation[sessStr] = """
             Почему точный прогноз расходов не построен:
             1. Вызовы API: GET /balance (\(money(totalBalance, "BYN"))), GET /documents (0 операций).
             2. Факт: на счёте доступно \(money(totalBalance, "BYN")).
@@ -1211,10 +1268,10 @@ enum AgentRunSheet: Identifiable {
                 text: "На счёте доступно \(money(totalBalance, "BYN")), но история операций в банке пуста (0 документов).\n\n• Факт (API): баланс \(money(totalBalance, "BYN"))\n• Пробел данных: нет истории регулярных списаний, поэтому оценить будущие расходы без ваших вводных нельзя.",
                 planTitle: "План: Финансовый прогноз",
                 plan: [
-                    RemotePlanStep(id: "bal", title: "Проверил остатки по счетам", detail: money(totalBalance, "BYN"), status: "done"),
+                    RemotePlanStep(id: "bal", title: "Проверил остаток по счёту", detail: money(totalBalance, "BYN"), status: "done"),
                     RemotePlanStep(id: "hist", title: "Проверил историю списаний", detail: "История пуста (0 документов)", status: "warning"),
                 ],
-                steps: ["Проверил остатки по счетам", "История списаний пуста"],
+                steps: ["Проверил остаток по счёту", "История списаний пуста"],
                 footnote: "Агент явно обозначает пробел данных и не выдумывает расходы."
             ), "Прогноз · нет истории", .warning)
         }
@@ -1222,10 +1279,10 @@ enum AgentRunSheet: Identifiable {
         let expectedOut = executedOut + pendingOut
         let left = totalBalance - expectedOut
         let enough = left >= 0
-        lastLocalExplanation[cid] = """
+        lastLocalExplanation[sessStr] = """
         Почему сделан такой финансовый вывод:
-        1. Вызовы API: GET /balance ×\(bank.accounts.count), GET /documents (\(bank.entries.count) док.).
-        2. Подтверждённые факты: суммарный баланс = \(money(totalBalance, "BYN")); регулярные списания по истории = \(money(executedOut, "BYN")); документы на подпись = \(money(pendingOut, "BYN")).
+        1. Вызовы API: GET /balance, GET /documents (\(entries.count) док.).
+        2. Подтверждённые факты: баланс выбранного счёта = \(money(totalBalance, "BYN")); регулярные списания по истории = \(money(executedOut, "BYN")); документы на подпись = \(money(pendingOut, "BYN")).
         3. Принятые допущения: регулярные платежи повторят прошлый месяц, а внеплановых налогов/закупок вне СДБО не возникнет.
         """
         let headline = enough
@@ -1233,20 +1290,20 @@ enum AgentRunSheet: Identifiable {
             : "Внимание: вероятен кассовый разрыв — не хватает \(money(abs(left), "BYN"))."
 
         let forecastPlan = [
-            RemotePlanStep(id: "bal", title: "Проверил остатки по счетам", detail: "\(bank.accounts.count) сч. · \(money(totalBalance, "BYN"))", status: "done"),
-            RemotePlanStep(id: "hist", title: "Проанализировал историю списаний", detail: "\(bank.entries.count) док. · \(money(executedOut, "BYN"))", status: "done"),
+            RemotePlanStep(id: "bal", title: "Проверил остаток по счёту", detail: "\(money(totalBalance, "BYN"))", status: "done"),
+            RemotePlanStep(id: "hist", title: "Проанализировал историю списаний", detail: "\(entries.count) док. · \(money(executedOut, "BYN"))", status: "done"),
             RemotePlanStep(id: "calc", title: "Рассчитал прогноз до конца месяца", detail: enough ? "Остаток: \(money(left, "BYN"))" : "Дефицит: \(money(abs(left), "BYN"))", status: enough ? "done" : "warning"),
         ]
         let forecastTrace = RemoteExecutionTrace(
             intent: "cashflow_forecast",
             engine: "local-contour",
             apiCalls: [
-                RemoteApiCallTrace(step: 1, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.2, summary: "GET /balance ×\(bank.accounts.count) → 200"),
-                RemoteApiCallTrace(step: 2, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.5, summary: "GET /documents (\(bank.entries.count)) → 200"),
+                RemoteApiCallTrace(step: 1, method: "GET", path: "/api/v1/accounts/balance", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.2, summary: "GET /balance → 200"),
+                RemoteApiCallTrace(step: 2, method: "GET", path: "/api/v1/clients/\(cid)/documents", requestId: UUID().uuidString, statusCode: 200, durationMs: 1.5, summary: "GET /documents (\(entries.count)) → 200"),
             ],
             facts: [
-                "Суммарный баланс по \(bank.accounts.count) счетам: \(money(totalBalance, "BYN")).",
-                "Регулярные списания по истории (\(bank.entries.count) док.): \(money(executedOut, "BYN")).",
+                "Баланс выбранного счёта: \(money(totalBalance, "BYN")).",
+                "Регулярные списания по истории (\(entries.count) док.): \(money(executedOut, "BYN")).",
                 "Документы на подпись: \(money(pendingOut, "BYN")).",
             ],
             assumptions: [
@@ -1265,6 +1322,11 @@ enum AgentRunSheet: Identifiable {
             trace: forecastTrace,
             footnote: "Факты получены из API банка. Допущение: внеплановых списаний до конца месяца не появится."
         ), enough ? "Прогноз · хватает" : "Прогноз · разрыв", enough ? .info : .warning)
+    }
+
+    private func accountEntries(_ bank: Bank) -> [Entry] {
+        guard let accountId = bank.activeAccount?.id else { return [] }
+        return bank.entries.filter { $0.account == accountId }
     }
 
     private func matchEntries(query: String, entries: [Entry]) -> [Entry] {
@@ -1340,9 +1402,10 @@ enum AgentRunSheet: Identifiable {
         return capitalized.count > 26 ? String(capitalized.prefix(26)) + "…" : capitalized
     }
 
-    private func ensureActiveThread(for firstPrompt: String, clientId: Int) -> Int {
+    private func ensureActiveThread(for firstPrompt: String, clientId: Int, accountId: String?) -> Int {
         let candidateTitle = Self.smartThreadTitle(for: firstPrompt)
-        if let id = activeThreadID, let idx = threads.firstIndex(where: { $0.id == id && $0.clientId == clientId }) {
+        if let id = activeThreadID,
+           let idx = threads.firstIndex(where: { $0.id == id && $0.belongs(to: clientId, accountId: accountId) }) {
             let current = threads[idx].title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if ["знакомство", "привет", "привет!", "здравствуйте", "новый чат"].contains(current),
                candidateTitle != "Знакомство" {
@@ -1350,7 +1413,8 @@ enum AgentRunSheet: Identifiable {
             }
             return idx
         }
-        let thread = ChatThread(clientId: clientId, title: candidateTitle, updatedAt: .now, tag: "Диалог", tagStyle: .neutral)
+        let thread = ChatThread(clientId: clientId, accountId: accountId, generalChat: accountId == nil,
+                                title: candidateTitle, updatedAt: .now, tag: "Диалог", tagStyle: .neutral)
         threads.insert(thread, at: 0)
         activeThreadID = thread.id
         return 0
@@ -1507,6 +1571,18 @@ struct AgentChatView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .onChange(of: bank.activeAccount?.id) { _, _ in
+            voice.stopRecording(bank: bank)
+            input = ""
+            otpInputs = [:]
+            expandedPlanIds = []
+        }
+        .onChange(of: bank.selectedClientId) { _, _ in
+            voice.stopRecording(bank: bank)
+            input = ""
+            otpInputs = [:]
+            expandedPlanIds = []
+        }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.activeSmsBanner)
         .sheet(item: $store.presentedRun) { presented in
             if case .payroll = presented,
@@ -1614,7 +1690,7 @@ struct AgentChatView: View {
     }
 
     private var utilityBar: some View {
-        let clientThreadsCount = store.threads(for: bank.selectedClientId).count
+        let clientThreadsCount = store.threads(for: bank.selectedClientId, accountId: bank.activeAccount?.id).count
         let activeTitle = store.activeThread?.title ?? "СберЧад"
         let activeSubtitle = store.activeThread?.tag ?? bank.activeClient.shortTitle
         return HStack(spacing: 10) {
@@ -1688,7 +1764,7 @@ struct AgentChatView: View {
     }
 
     private var emptyState: some View {
-        let sampleParty = bank.counterparties.first?.name ?? bank.entries.first?.party ?? "ООО Альфа"
+        let sampleParty = bank.counterparties.first?.name ?? "ООО Альфа"
         return ScrollView {
             VStack(spacing: 18) {
                 Spacer(minLength: 22)
@@ -1708,7 +1784,9 @@ struct AgentChatView: View {
                 VStack(spacing: 5) {
                     Text("СберЧад · \(bank.activeClient.shortTitle)")
                         .font(.headline)
-                    Text("Текстом или встроенным голосом iPhone: поиск операций, подготовка платежа по SMS и финансовый прогноз.")
+                    Text(bank.activeAccount == nil
+                         ? "Задайте вопрос о приложении или о том, как открыть счёт."
+                         : "Текстом или встроенным голосом iPhone: поиск операций, подготовка платежа по SMS и финансовый прогноз.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -1716,7 +1794,10 @@ struct AgentChatView: View {
                 }
 
                 VStack(spacing: 9) {
-                    if analysisMode {
+                    if bank.activeAccount == nil {
+                        quickPromptButton(title: "Как открыть счёт?", subtitle: "Подсказка по разделу «Продукты»",
+                                          prompt: "Как открыть расчётный счёт?")
+                    } else if analysisMode {
                         quickPromptButton(title: "Прогноз на 30 дней", subtitle: "Календарь, минимальный остаток и резерв",
                                           prompt: "Дай прогноз и стратегию на 30 дней")
                         quickPromptButton(title: "График расходов", subtitle: "По категориям за 30 дней",
@@ -2447,11 +2528,12 @@ struct AgentChatView: View {
 struct ChatHistoryDrawer: View {
     let clientTitle: String
     let clientId: Int
+    var accountId: String? = nil
     @Bindable var store: AgentChatStore
     @Binding var isPresented: Bool
 
     private var groupedThreads: [(String, [ChatThread])] {
-        let clientItems = store.threads(for: clientId)
+        let clientItems = store.threads(for: clientId, accountId: accountId)
         let calendar = Calendar.current
         let today = clientItems.filter { calendar.isDateInToday($0.updatedAt) }
         let yesterday = clientItems.filter { calendar.isDateInYesterday($0.updatedAt) }
@@ -2484,7 +2566,7 @@ struct ChatHistoryDrawer: View {
     }
 
     private var drawerContent: some View {
-        let totalCount = store.threads(for: clientId).count
+        let totalCount = store.threads(for: clientId, accountId: accountId).count
         return VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {

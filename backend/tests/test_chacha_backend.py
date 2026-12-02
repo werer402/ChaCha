@@ -99,7 +99,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         # 1. Search last transaction to ООО Альфа
         s_resp = self.client.post(
             "/api/agent/chat",
-            json={"sessionId": sid, "clientId": 2000000020, "message": "Найди последний платёж ООО Альфа"},
+            json={"sessionId": sid, "clientId": 2000000020, "message": "Найди последний платёж ООО Альфа",
+                  "preferredAccount": "BY03BPSB30121692710539330020"},
         )
         self.assertEqual(s_resp.status_code, 200)
         self.assertIn("840,50 BYN", s_resp.json()["reply"])
@@ -282,7 +283,8 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         with patch.dict("os.environ", {"CHACHA_TRUSTED_MODEL_ORIGIN": "https://trusted.example"}):
             resp = self.client.post(
                 "/api/agent/chat",
-                json={"sessionId": "sess-claude", "clientId": 2000000020, "message": "Повтори последний платёж Альфе"},
+                json={"sessionId": "sess-claude", "clientId": 2000000020, "message": "Повтори последний платёж Альфе",
+                      "preferredAccount": "BY03BPSB30121692710539330020"},
             )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -388,6 +390,52 @@ class ChaChaBackendTestSuite(unittest.TestCase):
         self.assertIsNotNone(r2.json()["draft"])
         self.assertEqual(r2.json()["draft"]["counterpartyName"], "ООО Бета")
         self.assertEqual(r2.json()["draft"]["amount"], "100.00")
+
+    def test_react_output_cannot_change_bank_facts_or_payment_details(self) -> None:
+        from unittest.mock import patch
+
+        model = self.app.state.orchestrator.llm_config
+        model.update(api_key="", base_url="http://127.0.0.1:8081/v1", model="qwen3-8b", persist_to_env=False)
+        store = self.app.state.bank_store
+        client_id = 2000000020
+        first, second = store.get_client(client_id)["accounts"]
+        before = store.list_documents(client_id)
+
+        with patch.dict("os.environ", {"CHACHA_LLM_REACT": "true"}):
+            model.chat_completion = AsyncMock(side_effect=[
+                '{"type":"tool_call","tool":"get_client_profile","args":{}}',
+                '{"type":"final","intent":"general_help","reply":"Баланс 1 000 000 BYN по данным банка."}',
+            ])
+            response = self.client.post("/api/agent/chat", json={
+                "sessionId": "verified-balance", "clientId": client_id, "preferredAccount": second,
+                "message": "Какая сумма сейчас доступна на бизнес-счёте?",
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(model.chat_completion.await_count, 2)
+            self.assertIn("19 830,00 BYN", response.json()["reply"])
+            self.assertNotIn("1 000 000", response.json()["reply"])
+            self.assertIn(f"/api/v1/accounts/{second}/balance",
+                          [call["path"] for call in response.json()["trace"]["apiCalls"]])
+
+            model.chat_completion = AsyncMock(return_value=(
+                '{"type":"tool_call","tool":"create_payment_draft","args":'
+                '{"customer_account":"' + second + '","counterparty_name":"ООО Альфа",'
+                '"amount":"250.00","purpose":"Другое назначение"}}'
+            ))
+            response = self.client.post("/api/agent/chat", json={
+                "sessionId": "verified-draft", "clientId": client_id, "preferredAccount": first,
+                "message": "Переведи 150 BYN ООО Бета за материалы",
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(model.chat_completion.await_count, 1)
+            draft = response.json()["draft"]
+            self.assertEqual(draft["amount"], "150.00")
+            self.assertEqual(draft["counterpartyName"], "ООО Бета")
+            self.assertEqual(draft["customerAccount"], first)
+            self.assertEqual(draft["purpose"], "Материалы")
+            after = store.list_documents(client_id)
+            self.assertEqual({doc["id"] for doc in after} - {doc["id"] for doc in before}, {draft["documentId"]})
+            self.assertEqual(store.get_balance(first)["balance"], "24950.00")
 
 
 if __name__ == "__main__":

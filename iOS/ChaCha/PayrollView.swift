@@ -16,6 +16,7 @@ struct PayrollView: View {
     private struct Approval {
         let items: PayrollPreview
         let clientId: Int
+        let sessionId: String
     }
 
     private struct Query: Equatable {
@@ -111,7 +112,7 @@ struct PayrollView: View {
         }
         .navigationDestination(isPresented: $showApproval) {
             if let approval {
-                PayrollApprovalView(bank: bank, data: approval.items, clientId: approval.clientId, sessionId: sessionId) { _ in
+                PayrollApprovalView(bank: bank, data: approval.items, clientId: approval.clientId, sessionId: approval.sessionId) { _ in
                     Task { await load(query) }
                 }
             }
@@ -140,14 +141,15 @@ struct PayrollView: View {
         guard !loadingDraft else { return }
         loadingDraft = true
         defer { loadingDraft = false }
+        let scopedSession = "\(sessionId):\(request.client):\(request.account ?? bank.accounts.first?.id ?? "")"
         do {
             let result = try await bank.api.payroll(clientId: request.client, period: request.period,
-                                                    account: request.account, sessionId: sessionId)
+                                                    account: request.account, sessionId: scopedSession)
             guard request == query else { return }
             preview = result
             error = nil
             if result.documentId != nil {
-                approval = Approval(items: result, clientId: request.client)
+                approval = Approval(items: result, clientId: request.client, sessionId: scopedSession)
                 showApproval = true
                 bank.isBackendConnected = true
                 await bank.refreshActiveClientFromBackend()

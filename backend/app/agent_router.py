@@ -47,10 +47,13 @@ def create_agent_and_demo_router(
     router = APIRouter(tags=["AI Agent & Jury Controls"])
 
     @router.get("/api/agent/workspace")
-    def agent_workspace(clientId: int, sessionId: str) -> dict:
-        profile = store.get_client(clientId)
+    async def agent_workspace(clientId: int, sessionId: str, account: str | None = None) -> dict:
+        ctx = orchestrator.get_session(sessionId, clientId, account)
+        profile = store.get_client(clientId, ctx.account)
+        if ctx.account is None:
+            return {"name": profile["name"], "accounts": [], "documents": [], "counterparties": [], "templates": []}
         documents = []
-        for doc in store.list_documents(clientId, limit=30):
+        for doc in store.list_documents(clientId, limit=30, account=ctx.account):
             fields = {a["enumName"]: a["value"] or "" for a in doc["attributes"]}
             documents.append({
                 "id": doc["id"], "status": doc["status"]["name"],
@@ -79,7 +82,10 @@ def create_agent_and_demo_router(
 
     async def payroll_summary(client_id: int, period: dt.date, account: str | None, session_id: str | None = None) -> dict:
         trace = ExecutionTrace(intent="payroll_screen", engine="bank-api")
-        bank = BankInternalClient(asgi_app, session_id or str(uuid.uuid4()), trace)
+        ctx = orchestrator.get_session(session_id, client_id, account) if session_id else None
+        if ctx is not None and ctx.account is None:
+            raise HTTPException(422, detail="Откройте расчётный счёт для выплаты зарплаты.")
+        bank = BankInternalClient(asgi_app, session_id or str(uuid.uuid4()), trace, scope=ctx)
         params = {"period": period.isoformat(), **({"account": account} if account else {})}
         try:
             return await read(bank, f"/api/v1/clients/{client_id}/payroll", params=params, method="POST" if session_id else "GET")
@@ -106,6 +112,8 @@ def create_agent_and_demo_router(
 
     @router.post("/api/agent/chat/stream")
     async def stream_chat(body: AgentChatRequest) -> StreamingResponse:
+        orchestrator.get_session(body.sessionId, body.clientId, body.preferredAccount)
+
         async def events():
             queue: asyncio.Queue[dict] = asyncio.Queue()
 
@@ -134,8 +142,10 @@ def create_agent_and_demo_router(
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     def require_pending(body: AgentSmsRequest | AgentConfirmSmsRequest | AgentCancelRequest, statuses: tuple[str, ...]):
-        ctx = orchestrator.get_session(body.sessionId, body.clientId)
-        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
+        ctx = orchestrator.get_session(body.sessionId, body.clientId, create=False)
+        if ctx.account is None:
+            raise HTTPException(409, detail="Для подтверждения нужен открытый счёт.")
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId, ctx.account)
         if payroll:
             if payroll["statusId"] != 17010:
                 raise HTTPException(status_code=409, detail="Статус ведомости изменился. Откройте расчёт, чтобы его обновить.")
@@ -152,6 +162,7 @@ def create_agent_and_demo_router(
         async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
             resp = await client.post(
                 f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/request-sms",
+                params={"account": ctx.account},
                 headers={
                     "Authorization": DEMO_JWT,
                     "X-Request-ID": req_id,
@@ -162,7 +173,7 @@ def create_agent_and_demo_router(
             detail = resp.json().get("message", "Не удалось запросить SMS-код")
             raise HTTPException(status_code=resp.status_code, detail=detail)
 
-        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId, ctx.account)
         if payroll and payroll["statusId"] == 17010:
             pass
         elif ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
@@ -175,7 +186,7 @@ def create_agent_and_demo_router(
     @router.post("/api/agent/confirm-sms", response_model=AgentConfirmSmsResponse)
     async def agent_confirm_sms(body: AgentConfirmSmsRequest) -> AgentConfirmSmsResponse:
         ctx = require_pending(body, ("sms_sent",))
-        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId)
+        payroll = store.payroll_view(body.clientId, body.documentId, body.sessionId, ctx.account)
         audit.log(
             "USER_SUBMITTED_OTP",
             f"Отправлена попытка проверки кода для документа #{body.documentId}",
@@ -190,6 +201,7 @@ def create_agent_and_demo_router(
         async with httpx.AsyncClient(transport=transport, base_url="http://bank.local") as client:
             sign_resp = await client.post(
                 f"/api/v1/clients/{body.clientId}/documents/{body.documentId}/sign",
+                params={"account": ctx.account},
                 headers={
                     "Authorization": DEMO_JWT,
                     "X-Request-ID": req_id,
@@ -281,7 +293,7 @@ def create_agent_and_demo_router(
     @router.post("/api/agent/cancel")
     async def agent_cancel_draft(body: AgentCancelRequest) -> dict[str, Any]:
         ctx = require_pending(body, ("waiting", "sms_sent"))
-        if not store.cancel_draft(body.clientId, body.documentId):
+        if not store.cancel_draft(body.clientId, body.documentId, ctx.account):
             raise HTTPException(status_code=409, detail="Статус изменился. Проверьте документ в списке.")
         if ctx.pending_draft and ctx.pending_draft.documentId == body.documentId:
             ctx.pending_draft.status = "cancelled"

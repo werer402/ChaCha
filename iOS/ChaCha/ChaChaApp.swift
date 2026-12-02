@@ -79,6 +79,7 @@ struct RootView: View {
             ChatHistoryDrawer(
                 clientTitle: bank.activeClient.shortTitle,
                 clientId: bank.selectedClientId,
+                accountId: bank.activeAccount?.id,
                 store: chatStore,
                 isPresented: $historyPresented
             )
@@ -102,6 +103,9 @@ struct RootView: View {
         }
         .task {
             await bank.syncBackendHealthAndData()
+        }
+        .onChange(of: bank.activeAccount?.id) { _, _ in
+            chatStore.startNewChat()
         }
         .onChange(of: bank.selectedClientId) { _, _ in
             chatStore.startNewChat()

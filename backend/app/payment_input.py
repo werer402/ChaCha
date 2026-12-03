@@ -6,6 +6,11 @@ PAYMENT_QUERY = re.compile(
     r"^(?:пожалуйста[,\s]+)?(?:не\s+)?(?:переведи(?:те)?|перевести|перешли(?:те)?|переслать|заплати(?:те)?|заплатить|оплати(?:те)?|оплатить|отправь(?:те)?|отправить|(?:создай|подготовь|сделай|проведи)\s+плат[её]ж)(?=\s|[,:.!?]|$)", re.I
 )
 PURPOSE = re.compile(r"(?:\s+|^)(?:за\s+|назначение\s*:?\s*)(.+)$", re.I)
+OWN_SOURCE_PHRASE = re.compile(
+    r"\b(?:со?|из)\s+(?:(?:моего|своего|нашего|выбранного|основного|расчетного)\s+)*"
+    r"сч[её]та(?:\s+BY\d{2}(?:[ -]?[A-Z0-9]){24})?\b", re.I
+)
+RECIPIENT_ACCOUNT_PHRASE = re.compile(r"\bна\s+сч[её]т\b", re.I)
 NUMBER = r"[+\-−]?\s*\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?"
 CURRENCY_AMOUNT = re.compile(rf"(?<![\w.,+-])({NUMBER})\s*(?:byn|руб(?:лей|ля)?\.?|белорусских\s+рублей)(?!\w)", re.I)
 BARE_AMOUNT = re.compile(rf"(?<![\w.,+-])({NUMBER})(?![\w.,])")
@@ -18,6 +23,7 @@ def split_payment(text: str) -> tuple[str, Decimal | None, str | None, str | Non
     body = PAYMENT_QUERY.sub("", text, count=1).strip(" ,:!?")
     purpose = PURPOSE.search(body)
     main = body[:purpose.start()].strip() if purpose else body
+    main = RECIPIENT_ACCOUNT_PHRASE.sub(" ", OWN_SOURCE_PHRASE.sub(" ", main))
     amount_source = IDENTIFIER.sub(lambda match: " " * len(match[0]), main)
     matches = list(CURRENCY_AMOUNT.finditer(amount_source))
     if matches:

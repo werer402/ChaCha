@@ -70,6 +70,7 @@ struct ChatThread: Identifiable, Codable {
     var updatedAt = Date()
     var tag: String
     var tagStyle: ChatTagStyle = .neutral
+    var stoppedForAccountAccess: Bool? = nil
     var messages: [ChatMessage] = []
 }
 
@@ -331,6 +332,21 @@ enum AgentRunSheet: Identifiable {
         threads[tIdx].messages.append(ChatMessage(role: .user, text: text))
         threads[tIdx].updatedAt = .now
         persist()
+
+        if AccountAccessPolicy.denies(text, ownAccounts: bank.accounts.map(\.id)) {
+            pendingSlotMode.removeValue(forKey: sessionUUID)
+            threads[tIdx].stoppedForAccountAccess = true
+            lastLocalExplanation[cid] = "Счёт списания или проверки должен принадлежать активной организации."
+            threads[tIdx].messages.append(ChatMessage(role: .agent, text: AccountAccessPolicy.deniedReply))
+            threads[tIdx].tag = "Доступ к счетам"
+            threads[tIdx].tagStyle = .warning
+            bank.appendLocalAudit(eventType: "ACCOUNT_ACCESS_BLOCKED",
+                                  summary: "Запрос остановлен проверкой принадлежности счёта",
+                                  sessionId: sessionUUID.uuidString)
+            promoteThread(at: tIdx)
+            persist()
+            return
+        }
 
         isSending = true
         livePlanTitle = "Составляю план задачи…"
@@ -1342,7 +1358,8 @@ enum AgentRunSheet: Identifiable {
 
     private func ensureActiveThread(for firstPrompt: String, clientId: Int) -> Int {
         let candidateTitle = Self.smartThreadTitle(for: firstPrompt)
-        if let id = activeThreadID, let idx = threads.firstIndex(where: { $0.id == id && $0.clientId == clientId }) {
+        if let id = activeThreadID, let idx = threads.firstIndex(where: { $0.id == id && $0.clientId == clientId }),
+           threads[idx].stoppedForAccountAccess != true {
             let current = threads[idx].title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if ["знакомство", "привет", "привет!", "здравствуйте", "новый чат"].contains(current),
                candidateTitle != "Знакомство" {

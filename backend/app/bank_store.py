@@ -162,6 +162,11 @@ class BankStore:
                 raise BankApiError(404, "Not Found", f"Клиент с id={client_id} не найден")
             return copy.deepcopy(client)
 
+    def owns_account(self, client_id: int, account_number: str) -> bool:
+        with self._lock:
+            account = self.accounts.get(account_number)
+            return account is not None and account["clientId"] == client_id
+
     def get_balance(self, account_number: str) -> dict[str, Any]:
         self.check_fault("balance")
         acc_clean = account_number.strip()

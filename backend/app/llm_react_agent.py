@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from .account_access import account_access_response, normalize_account
 from .audit import AuditLogger
 from .input_validation import user_explicitly_requested_payment
 from .llm_config import LlmConfigStore
@@ -20,6 +21,8 @@ TOOL_HUMAN_TITLES = {
     "search_documents": "Ищу платёжные документы по истории",
     "create_payment_draft": "Формирую черновик платежа на подпись",
 }
+
+ACCOUNT_ARGUMENTS = {"get_account_balance": "account_number", "create_payment_draft": "customer_account"}
 
 FORBIDDEN_TOOLS = {"sign_document", "request_sms", "cancel_draft", "transfer_money", "send_payment"}
 
@@ -178,18 +181,25 @@ async def run_react_turn(
             tool_args = parsed.get("args") or {}
             if not isinstance(tool_args, dict):
                 tool_args = {}
-            thought = str(parsed.get("thought") or "").strip()
+            account_arg = ACCOUNT_ARGUMENTS.get(tool_name)
+            if account_arg:
+                iban = normalize_account(str(tool_args.get(account_arg) or preferred_account or ""))
+                if iban and not bank_client.owns_account(ctx.client_id, iban):
+                    return account_access_response(ctx, trace, audit)
+                if tool_name == "create_payment_draft" and preferred_account and iban != preferred_account:
+                    return account_access_response(ctx, trace, audit)
+                if iban:
+                    tool_args[account_arg] = iban
 
             step_key = f"step_{step_idx + 1}"
-            human_title = thought if (thought and len(thought) <= 72) else TOOL_HUMAN_TITLES.get(tool_name, f"Выполняю шаг: {tool_name}")
-            plan.start(step_key, title=human_title)
+            plan.start(step_key, title=TOOL_HUMAN_TITLES.get(tool_name, "Проверяю доступное действие"))
 
             audit.log(
                 "LLM_TOOL_CALL",
                 f"{llm_config.model} → {tool_name}({json.dumps(tool_args, ensure_ascii=False)[:120]})",
                 session_id=ctx.session_id,
                 client_id=ctx.client_id,
-                details={"model": llm_config.model, "tool": tool_name, "args": tool_args, "thought": thought},
+                details={"model": llm_config.model, "tool": tool_name, "args": tool_args},
             )
 
             obs, draft_maybe = await _execute_react_tool(
@@ -414,26 +424,27 @@ async def _execute_react_tool(
 
         # Hard Security Guardrail #3: Verify counterparty exists in client's verified directory (prevents IBAN spoofing!)
         cp_code, cp_list, _ = await bank.request("GET", f"/api/v1/clients/{client_id}/counterparties")
-        if cp_code == 200 and isinstance(cp_list, list):
-            verified = next(
-                (p for p in cp_list if p.get("unp") == cp_unp and p.get("account") == cp_acc),
-                None,
+        if cp_code != 200 or not isinstance(cp_list, list):
+            return {"statusCode": cp_code if cp_code != 200 else 502, "error": "Справочник получателей недоступен."}, None
+        verified = next(
+            (p for p in cp_list if p.get("unp") == cp_unp and p.get("account") == cp_acc),
+            None,
+        )
+        if verified is None:
+            audit.log(
+                "SECURITY_GUARDRAIL_BLOCKED",
+                f"Отклонён черновик с неверифицированными реквизитами получателя ({cp_name}, УНП {cp_unp})",
+                session_id=session_id,
+                client_id=client_id,
+                details={"cp_name": cp_name, "cp_unp": cp_unp, "cp_acc": cp_acc},
             )
-            if verified is None:
-                audit.log(
-                    "SECURITY_GUARDRAIL_BLOCKED",
-                    f"Отклонён черновик с неверифицированными реквизитами получателя ({cp_name}, УНП {cp_unp})",
-                    session_id=session_id,
-                    client_id=client_id,
-                    details={"cp_name": cp_name, "cp_unp": cp_unp, "cp_acc": cp_acc},
-                )
-                return {
-                    "statusCode": 422,
-                    "error": "SECURITY_GUARDRAIL_BLOCKED: получатель с указанными УНП и IBAN не найден в справочнике контрагентов клиента.",
-                }, None
-            cp_name = verified["name"]
-            cp_bank = verified.get("bank", cp_bank)
-            cp_bic = verified.get("bic", cp_bic)
+            return {
+                "statusCode": 422,
+                "error": "SECURITY_GUARDRAIL_BLOCKED: получатель с указанными УНП и IBAN не найден в справочнике контрагентов клиента.",
+            }, None
+        cp_name = verified["name"]
+        cp_bank = verified.get("bank", cp_bank)
+        cp_bic = verified.get("bic", cp_bic)
 
         # 1. Check balance first & block overdraft
         b_code, b_data, _ = await bank.request("GET", f"/api/v1/accounts/{cust_acc}/balance")

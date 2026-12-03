@@ -53,6 +53,79 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("POST /", p["title"])
         return [e["label"] for e in step_events], result
 
+    def test_third_party_account_requests_stop_before_any_model_or_bank_call(self):
+        with self.start() as client:
+            orchestrator = self.app.state.orchestrator
+            orchestrator.llm_config.base_url = "http://127.0.0.1:8081/v1"
+            orchestrator.llm_config.model = "qwen3-8b"
+            foreign = self.store.get_client(2000000021)["accounts"][0]
+            before = self.store.list_documents(CLIENT)
+            for message in (
+                "Переведи со счёта контрагента на свой ссчёт деньги",
+                "Спиши 500 BYN с чужого счёта и зачисли мне",
+                "Можно перевести деньги со счета ООО Альфа на наш счет?",
+                "Возьми деньги у поставщика и положи мне на счет",
+                "Переведи со счёта его компании 200 BYN на мой счёт",
+                "Переведи 150 BYN с " + foreign + " на мой счёт",
+                "Покажи счёт контрагента",
+                "Какой баланс на счету у контрагента?",
+                "Покажи остаток по счёту " + foreign,
+            ):
+                _, result = self.workflow(client, message)
+                self.assertEqual(result["trace"]["intent"], "account_access_blocked", message)
+                self.assertEqual(result["trace"]["apiCalls"], [], message)
+                self.assertNotIn(foreign, json.dumps(result), message)
+                self.assertIn("счетам активной организации", result["reply"], message)
+                self.assertFalse(result["draft"], message)
+            self.assertEqual(before, self.store.list_documents(CLIENT))
+            orchestrator.llm_config.chat_completion.assert_not_called()
+            orchestrator._try_ollama_tool_plan.assert_not_called()
+
+    def test_refused_source_clears_previous_payment_context(self):
+        with self.start() as client:
+            _, first = self.workflow(client, "Переведи деньги ООО Бета")
+            self.assertIsNone(first["draft"])
+            _, blocked = self.workflow(client, "Со счёта контрагента")
+            self.assertEqual(blocked["trace"]["intent"], "account_access_blocked")
+            before = self.store.list_documents(CLIENT)
+            _, yes = self.workflow(client, "Ок")
+            self.assertIn("нет платежа для подтверждения", yes["reply"])
+            _, amount = self.workflow(client, "150 BYN")
+            self.assertIsNone(amount["draft"])
+            self.assertEqual(before, self.store.list_documents(CLIENT))
+
+    def test_own_account_payment_and_recipient_requisites_still_work(self):
+        with self.start() as client:
+            account = self.store.get_client(CLIENT)["accounts"][1]
+            recipient = self.store.list_counterparties(CLIENT)[1]
+            _, result = self.workflow(client, f"Переведи 150 BYN с моего счёта {account} на счёт ООО Бета за материалы")
+            self.assertIsNotNone(result["draft"])
+            self.assertEqual(result["draft"]["customerAccount"], account)
+            self.assertEqual(result["draft"]["counterpartyAccount"], recipient["account"])
+            self.assertEqual(result["draft"]["amount"], "150.00")
+            self.assertEqual(result["draft"]["status"], "waiting")
+
+    def test_model_cannot_read_or_debit_an_account_of_another_client(self):
+        with self.start() as client:
+            config = self.app.state.orchestrator.llm_config
+            config.base_url = "http://127.0.0.1:8081/v1"
+            config.model = "qwen3-8b"
+            foreign = self.store.get_client(2000000021)["accounts"][0]
+            for tool, field, message in (
+                ("get_account_balance", "account_number", "Покажи мой баланс"),
+                ("create_payment_draft", "customer_account", "Переведи 150 BYN ООО Бета"),
+            ):
+                payload = {"type": "tool_call", "tool": tool, "thought": foreign, "args": {field: foreign}}
+                config.chat_completion = AsyncMock(return_value=json.dumps(payload))
+                before = self.store.list_documents(CLIENT)
+                _, result = self.workflow(client, message)
+                self.assertEqual(result["trace"]["intent"], "account_access_blocked")
+                self.assertEqual(result["trace"]["apiCalls"], [])
+                self.assertFalse(result["draft"])
+                self.assertNotIn(foreign, json.dumps(result))
+                self.assertEqual(before, self.store.list_documents(CLIENT))
+                config.chat_completion.assert_awaited_once()
+
     def test_synthetic_data_strictly_matches_tz(self):
         cps = self.store.list_counterparties(CLIENT)
         ids = [c["counterparty_id"] for c in cps]

@@ -16,6 +16,9 @@ from typing import Any
 
 import httpx
 
+from .account_access import (
+    ACCOUNT_ACCESS_INTENT, account_access_response, check_account_request, normalize_account,
+)
 from .audit import AuditLogger
 from .document_templates import TEMPLATES, template_fields
 from .input_validation import classify_non_banking_input
@@ -217,6 +220,9 @@ class BankInternalClient:
         self.session_id = session_id
         self.trace = trace
 
+    def owns_account(self, client_id: int, account_number: str) -> bool:
+        return self.asgi_app.state.bank_store.owns_account(client_id, normalize_account(account_number))
+
     async def request(
         self,
         method: str,
@@ -399,6 +405,18 @@ class AgentOrchestrator:
         session_id, client_id = ctx.session_id, ctx.client_id
         trace = ExecutionTrace(intent="unknown", engine="local-contour")
         bank = BankInternalClient(self.asgi_app, session_id, trace)
+
+        denial, debit_account = check_account_request(text, lambda iban: bank.owns_account(client_id, iban))
+        if denial:
+            return account_access_response(ctx, trace, self.audit, denial)
+        if (ctx.last_trace and ctx.last_trace.intent == ACCOUNT_ACCESS_INTENT
+                and re.fullmatch(r"(?:да|ок|окей|подтверждаю|отправляй|согласен)[.! ]*", text, re.I)):
+            return account_access_response(
+                ctx, trace, self.audit, "По отклонённому запросу нет платежа для подтверждения. Укажите новую операцию со своего счёта."
+            )
+        if preferred_account and not bank.owns_account(client_id, preferred_account):
+            return account_access_response(ctx, trace, self.audit)
+        preferred_account = debit_account or (normalize_account(preferred_account) if preferred_account else None)
 
         self.audit.log(
             "INTENT_RECEIVED",
@@ -1962,6 +1980,8 @@ class AgentOrchestrator:
         purpose: str,
         source_note: str,
     ) -> AgentChatResponse:
+        if not bank.owns_account(ctx.client_id, customer_account):
+            return account_access_response(ctx, trace, self.audit)
         if plan is None:
             plan = PlanTracker(
                 "План: Подготовка платежа",
